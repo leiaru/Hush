@@ -1,0 +1,43 @@
+<!-- Synthetic Gemini temporary-chat fixture using semantic component boundaries.
+     Angular-generated attributes, tracking values and opaque IDs are omitted.
+     Component tags/classes and busy states exercise explicit capture predicates.
+     After the first send, the history header replaces the toolbar mode toggle. -->
+<style>chat-window-content,infinite-scroller,user-query,user-query-content,model-response,model-response-content,message-content{display:block}.cdk-visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden}</style>
+<chat-window-content>
+  <infinite-scroller data-test-id="chat-history-container" class="chat-history temporary-chat">
+    <div class="temporary-chat-header"><span class="info-text">Temporary Chat</span></div>
+    <div class="conversation-container message-actions-hover-boundary">
+      <user-query><user-query-content>
+        <div class="file-preview-container"></div>
+        <div class="query-content"><div class="query-text"><h5 class="cdk-visually-hidden screen-reader-user-query-label"><span>You said</span> Duplicate synthetic prompt summary</h5><p class="query-text-line">My literal input includes **not bold** and &lt;script&gt;not executable&lt;/script&gt;.</p><p class="query-text-line">  Keep the indentation.</p></div></div>
+        <button aria-label="Expand">Expand</button><button aria-label="Copy prompt">Copy prompt</button><button aria-label="Edit">Edit</button>
+      </user-query-content></user-query>
+      <model-response><response-container>
+        <thinking-overlay></thinking-overlay>
+        <div class="model-response-label-announcer" aria-busy="false"><h6 class="cdk-visually-hidden screen-reader-model-response-label">Gemini said</h6></div>
+        <model-response-content><structured-content-container><message-content>
+          <div class="markdown markdown-main-panel" aria-busy="false" aria-live="polite">
+            <h2>Synthetic sample</h2><p>A <b>formatted</b> answer.</p>
+            <ul><li><p>First item</p></li><li><p>Second item</p></li></ul>
+            <response-element><table-block><div class="table-content"><table>
+              <thead><tr><th>Category</th><th>Value</th></tr></thead>
+              <tbody><tr><td>First</td><td>Alpha</td></tr><tr><td>Second</td><td>Beta</td></tr></tbody>
+            </table></div><div class="table-footer"><button aria-label="More options">More options</button></div></table-block></response-element>
+            <response-element><code-block>
+              <div class="code-block-decoration"><span>Python</span><button aria-label="Download code">Download code</button><button aria-label="Copy code">Copy code</button></div>
+              <pre><code role="text" data-test-id="code-content" class="code-container formatted"><span>def check_sample():</span>
+    <span>return True</span>
+</code></pre>
+            </code-block></response-element>
+            <p>Visit <response-element><link-block><a href="https://example.com">Example</a></link-block></response-element>.</p>
+          </div>
+        </message-content></structured-content-container></model-response-content>
+        <div class="response-footer complete"><sources-list></sources-list></div>
+        <message-actions><button aria-label="Redo">Redo</button><button aria-label="Copy">Copy</button></message-actions>
+      </response-container></model-response>
+      <div class="restart-chat-button-scroll-placeholder"></div>
+      <model-response-disclaimers></model-response-disclaimers>
+    </div>
+  </infinite-scroller>
+</chat-window-content>
+<input-container><div role="textbox" aria-label="Enter a prompt for Gemini" contenteditable="true">Unsent synthetic draft</div></input-container>

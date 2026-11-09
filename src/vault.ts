@@ -1,0 +1,639 @@
+import { addConversation, createVault, openConversation, renameConversation, unlockVault, verifyBackup, vaultIdentity, prepareTouchIdKey, sealPasskeyEnrollment, unlockWithPasskey } from "./crypto";
+import { MAX_VAULT_BYTES, validateConversation, validateVault } from "./schema";
+import type { Snapshot, Vault } from "./schema";
+import { providerForUrl, providerName } from "./sites";
+import type { ChatMode, Provider } from "./sites";
+import { renderConversation } from "./render";
+import { changeView, configureView, receiveViewState } from "./view";
+import { openViewState, sealViewState } from "./handoff";
+import type { EncryptedViewState, ViewState } from "./handoff";
+import { startCapture, CaptureFailure } from "./capture-client";
+import { captureDiagnosticText } from "./capture-diagnostic";
+import { createUnlockSession, sessionMinutes } from "./session";
+import { defaultSettings, validateSettings, validatePasskeyEnrollment, SETTINGS_KEY, PASSKEY_KEY } from "./settings";
+import type { Settings, PasskeyEnrollment } from "./settings";
+import { createPasskey, getPasskeySecret, passkeyLabel } from "./passkey";
+import { createOpeningAuthentication } from "./opening-auth";
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
+let vault: Vault | null = null;
+let key: CryptoKey | null = null;
+let pending: Snapshot | null = null;
+let selectedId: string | null = null;
+let sourceTab: number | null = null;
+let sourceProvider: Provider | null = null;
+let busy = false;
+let initialized = false;
+let epoch = 0;
+let sessionTimer: ReturnType<typeof setTimeout> | undefined;
+const session = createUnlockSession();
+let settings: Settings = defaultSettings();
+let enrollment: PasskeyEnrollment | null = null;
+let vaultId: string | null = null;
+let setupRequested = false;
+let activePasskey: AbortController | null = null;
+let enrollingId: string | null = null;
+let authentication: "passphrase" | "touchId" | null = null;
+let ownCommit: string | null = null;
+let activeCapture: ReturnType<typeof startCapture> | null = null;
+let lastCaptureDiagnostic: string | null = null;
+let activeMove: AbortController | null = null;
+let incomingView: EncryptedViewState | null = null;
+let pendingCoverage: "scanned" | "loaded" = "loaded";
+const params = new URLSearchParams(location.search);
+const openingAuthentication = createOpeningAuthentication(() => void run(unlockPasskey));
+configureView(() => void run(moveView));
+
+async function rpc<T>(message: object): Promise<T> {
+  const result = await chrome.runtime.sendMessage(message);
+  if (!result?.ok) throw new Error(result?.error || "The extension could not access local storage.");
+  return result.value as T;
+}
+function notice(message: string, error = false): void {
+  $("notice").textContent = message;
+  $("notice").classList.toggle("error", error);
+  $("notice").hidden = !message;
+}
+function checkExpiry(): boolean {
+  if (key && !session.valid()) { lock(); notice("Your fixed session expired. Unlock Hush again to continue."); return false; }
+  return true;
+}
+function still(generation: number): boolean { checkExpiry(); return generation === epoch; }
+function watchExpiry(): void {
+  clearTimeout(sessionTimer);
+  if (checkExpiry() && key) sessionTimer = setTimeout(watchExpiry, Math.min(60_000, session.remaining()));
+}
+function beginUnlock(unlocked: CryptoKey, method: "passphrase" | "touchId"): void {
+  key = unlocked; authentication = method; session.start(settings.sessionMinutes); watchExpiry();
+}
+function cancelRename(): void {
+  $("rename-form").hidden = true;
+  $<HTMLFormElement>("rename-form").reset();
+  $("rename-record").setAttribute("aria-expanded", "false");
+}
+function closeReader(): void {
+  cancelRename();
+  selectedId = null;
+  $("reader").hidden = true;
+  $("reader-title").textContent = "";
+  $("reader-meta").textContent = "";
+  $("read-content").replaceChildren();
+}
+function cancelSave(): void {
+  pending = null;
+  $("save-panel").hidden = true;
+  $<HTMLFormElement>("save-form").reset();
+  $("snapshot-info").textContent = "";
+  $("preview-content").replaceChildren();
+}
+function clearCaptureDiagnostic(): void {
+  lastCaptureDiagnostic = null;
+  $("capture-diagnostic").hidden = true;
+  $("capture-diagnostic-report").textContent = "";
+  $("capture-diagnostic-status").textContent = "";
+  $("capture-diagnostic-status").hidden = true;
+  $<HTMLDetailsElement>("capture-diagnostic-details").open = false;
+}
+function lock(): void {
+  openingAuthentication.cancel();
+  activeMove?.abort(); activeMove = null; incomingView = null;
+  activeCapture?.cancel(); activeCapture = null;
+  $("capture-progress").hidden = true;
+  epoch++;
+  key = null; authentication = null; busy = false;
+  activePasskey?.abort(); activePasskey = null; setupRequested = false;
+  session.clear(); clearTimeout(sessionTimer);
+  $<HTMLFormElement>("touch-setup").reset();
+  cancelSave(); closeReader(); clearCaptureDiagnostic();
+  $<HTMLFormElement>("auth-form").reset();
+  $<HTMLFormElement>("restore-form").reset();
+  $("restore-panel").hidden = true;
+  render();
+}
+function render(): void {
+  $("auth").hidden = !!key;
+  $("lock").hidden = !key;
+  $("lock-state").textContent = key ? "UNLOCKED" : "LOCKED";
+  $("auth-title").textContent = vault ? "Unlock your vault" : "Make a little room for privacy.";
+  $("auth-description").textContent = vault ? "Enter your passphrase to save or open a conversation." : "Choose a passphrase. Only encrypted messages are written to this device.";
+  $("auth-submit").textContent = busy ? "Working…" : vault ? "Unlock" : "Create vault";
+  $("confirm-row").hidden = !!vault;
+  $("create-warning").hidden = !!vault;
+  $<HTMLInputElement>("confirmation").required = !vault;
+  $<HTMLInputElement>("passphrase").minLength = vault ? 1 : 12;
+  $<HTMLInputElement>("passphrase").autocomplete = vault ? "current-password" : "new-password";
+  for (const element of document.querySelectorAll<HTMLInputElement | HTMLButtonElement>("[data-task]")) element.disabled = busy || !initialized;
+  $<HTMLButtonElement>("export").disabled = busy || !vault;
+  $<HTMLButtonElement>("capture").disabled = busy || !key || sourceTab === null || sourceProvider === null;
+  renderList(); renderSettings();
+}
+function renderList(): void {
+  const search = $<HTMLInputElement>("search").value.toLocaleLowerCase();
+  const entries = (vault?.records ?? []).filter(record => `${record.meta.title} ${providerName(record.meta.provider)}`.toLocaleLowerCase().includes(search));
+  $("record-count").textContent = String(vault?.records.length ?? 0);
+  const list = $("records"); list.replaceChildren();
+  for (const record of entries) {
+    const button = document.createElement("button"); button.type = "button"; button.className = "record";
+    const title = document.createElement("strong"); title.textContent = record.meta.title;
+    const details = document.createElement("small");
+    details.textContent = `${providerName(record.meta.provider)} · ${new Date(record.meta.savedAt).toLocaleDateString()} · ${record.meta.messageCount} messages${key ? "" : " · locked"}`;
+    button.append(title, details);
+    button.disabled = busy;
+    button.classList.toggle("selected", record.meta.id === selectedId);
+    button.setAttribute("aria-pressed", String(record.meta.id === selectedId));
+    button.addEventListener("click", () => void run(generation => showRecord(record.meta.id, generation)));
+    const remove = document.createElement("button"); remove.type = "button"; remove.className = "danger delete-conversation";
+    remove.textContent = "Delete";
+    remove.setAttribute("aria-label", `Delete conversation: ${record.meta.title}`);
+    remove.title = key ? "Delete this conversation from the vault" : "Unlock the vault to delete this conversation";
+    remove.disabled = busy || !key;
+    remove.addEventListener("click", () => requestDelete(record.meta.id));
+    const row = document.createElement("div"); row.className = "record-row";
+    row.append(button, remove); list.append(row);
+  }
+  $("empty").hidden = entries.length > 0;
+  $("empty").querySelector("p")!.textContent = search ? "No matching titles or providers." : "Some conversations are worth keeping.";
+}
+async function showRecord(id: string, generation: number): Promise<void> {
+  if (!key || !vault) { notice("Unlock your vault to read this conversation."); $("passphrase").focus(); return; }
+  const record = vault.records.find(entry => entry.meta.id === id);
+  if (!record) return;
+  cancelSave();
+  const body = await openConversation(vault, key, record);
+  if (!still(generation)) return;
+  closeReader(); selectedId = record.meta.id;
+  $("reader-title").textContent = record.meta.title;
+  $("reader-meta").textContent = `${providerName(record.meta.provider)} · saved ${new Date(record.meta.savedAt).toLocaleString()} · ${body.messages.length} messages${body.version === 1 ? " · legacy text snapshot" : ""}`;
+  renderConversation($("read-content"), body, record.meta.provider);
+  $("reader").hidden = false;
+  $("reader").scrollIntoView({ block: "nearest" });
+}
+async function moveView(generation: number): Promise<void> {
+  if (incomingView && !key) throw new Error("Unlock this view before moving its unsaved preview again.");
+  const controller = new AbortController(); activeMove = controller;
+  try {
+    const token = crypto.randomUUID();
+    const envelope = key && vault ? await sealViewState(key, vault.kdf.salt, token, {
+      pending, title: $<HTMLInputElement>("chat-title").value,
+      manualConfirmed: $<HTMLInputElement>("manual-confirm").checked,
+      coverage: pendingCoverage, selectedId, search: $<HTMLInputElement>("search").value,
+      renameTitle: $("rename-form").hidden ? null : $<HTMLInputElement>("rename-title").value,
+    }) : null;
+    if (!still(generation)) return;
+    await changeView(params.get("view") === "full", sourceTab, token, envelope, controller.signal);
+  } finally { if (activeMove === controller) activeMove = null; }
+}
+async function restoreView(state: ViewState, generation: number): Promise<void> {
+  $<HTMLInputElement>("search").value = state.search;
+  if (state.selectedId) await showRecord(state.selectedId, generation);
+  if (!still(generation)) return;
+  if (state.renameTitle !== null && selectedId) {
+    $<HTMLInputElement>("rename-title").value = state.renameTitle;
+    $("rename-form").hidden = false; $("rename-record").setAttribute("aria-expanded", "true");
+  }
+  if (state.pending) {
+    showSnapshot(state.pending, state.coverage);
+    $<HTMLInputElement>("chat-title").value = state.title;
+    $<HTMLInputElement>("manual-confirm").checked = state.manualConfirmed;
+  }
+}
+async function run(operation: (generation: number) => Promise<void>): Promise<void> {
+  if (!checkExpiry() || busy || !initialized) return;
+  const generation = epoch;
+  busy = true; notice(""); render();
+  try { await operation(generation); }
+  catch (error) { if (still(generation)) notice(error instanceof Error ? error.message : "Something went wrong. Nothing was saved.", true); }
+  finally { if (still(generation)) { busy = false; render(); } }
+}
+async function commit(next: Vault, expected: string | null, generation: number): Promise<boolean> {
+  if (!still(generation)) return false;
+  ownCommit = next.revision;
+  let stored: Vault;
+  try { stored = await rpc<Vault>({ type: "COMMIT_VAULT", vault: next, expectedRevision: expected }); }
+  finally { ownCommit = null; }
+  // An already-dispatched write can finish during locking; never restore a key.
+  vault = validateVault(stored); vaultId = await vaultIdentity(vault);
+  if (!still(generation)) { render(); return false; }
+  return true;
+}
+async function chatRequest<T>(request: "INSPECT_CHAT" | "CAPTURE_CHAT"): Promise<T> {
+  const result = await rpc<{ ok: boolean; value: T; error?: string }>({ type: "CHAT_REQUEST", tabId: sourceTab, request });
+  if (!result?.ok) throw new Error(result?.error || "Hush could not read this chat. Try Retry connection.");
+  return result.value;
+}
+async function inspectSource(): Promise<void> {
+  $("reconnect").hidden = true;
+  if (sourceTab === null) return;
+  try {
+    const { mode, provider } = await chatRequest<{ mode: ChatMode; provider: Provider | null }>("INSPECT_CHAT");
+    sourceProvider = provider;
+    if (!sourceProvider) throw new Error("Open a supported ChatGPT, Claude or Gemini page to save a chat.");
+    $("source-title").textContent = `${providerName(sourceProvider)} → your device`;
+    $("source-status").textContent = mode === "temporary" ? "Save temporary chats locally." : "Temporary mode is not confirmed. Manual saving is still available after unlocking.";
+  } catch (error) {
+    sourceProvider = null;
+    $("reconnect").hidden = false;
+    $("source-status").textContent = error instanceof Error ? error.message : "Could not connect Hush. Check its site access, then choose Retry connection.";
+  }
+}
+
+async function finishUnlock(generation: number): Promise<void> {
+  if (incomingView && vault && key) {
+    const encrypted = incomingView;
+    const state = await openViewState(key, vault.kdf.salt, encrypted);
+    if (!still(generation) || incomingView !== encrypted) return;
+    incomingView = null; await restoreView(state, generation);
+    if (still(generation)) notice("Your unsaved view was restored. Nothing was automatically saved.");
+  } else notice("Vault unlocked for this view. Its session has a fixed expiry.");
+}
+let touchMessage = "";
+const enrolled = () => !!vaultId && enrollment?.vaultId === vaultId;
+function renderSettings(): void {
+  $<HTMLSelectElement>("session-duration").value = String(settings.sessionMinutes);
+  const deadline = session.deadline();
+  $("session-status").textContent = key && deadline
+    ? `This view locks at ${new Date(deadline).toLocaleTimeString()}. Changes apply the next time you unlock, not to this session.`
+    : `Your next unlock lasts ${settings.sessionMinutes} minutes. Changes apply to future unlocks only.`;
+  $("touch-status").textContent = `${enrolled() ? `Configured with “${passkeyLabel(enrollment!.enrollmentId)}”. ` : ""}${touchMessage || "Turn on Touch ID to set up a browser passkey. The switch stays off until a fresh verification unlocks the vault successfully."}`;
+  $("touch-toggle").setAttribute("aria-checked", String(enrolled()));
+  $("touch-toggle-state").textContent = enrolled() ? "On" : "Off";
+  $("touch-setup").hidden = !key || !setupRequested || enrolled();
+  $("touch-unlock").hidden = !vault || !!key || !enrolled();
+  $("touch-unlock").textContent = "Unlock with Touch ID";
+  $("touch-progress").hidden = !activePasskey;
+  $("touch-progress-status").textContent = activePasskey ? touchMessage : "";
+}
+async function refreshPreferences(): Promise<void> {
+  const result = await rpc<{ settings: unknown; enrollment: unknown }>({ type: "READ_SETTINGS" });
+  settings = validateSettings(result.settings); enrollment = validatePasskeyEnrollment(result.enrollment);
+}
+function closeSettings(): void {
+  activePasskey?.abort(); setupRequested = false;
+  $<HTMLFormElement>("touch-setup").reset();
+  $("settings-panel").hidden = true; $("settings").setAttribute("aria-expanded", "false"); $("settings").focus();
+}
+$("settings").addEventListener("click", () => {
+  if (!$("settings-panel").hidden) { closeSettings(); return; }
+  renderSettings(); $("settings-panel").hidden = false; $("settings").setAttribute("aria-expanded", "true"); $("session-duration").focus();
+});
+$("close-settings").addEventListener("click", closeSettings);
+$("settings-panel").addEventListener("keydown", event => { if (event.key === "Escape") { event.preventDefault(); closeSettings(); } });
+$("duration-form").addEventListener("submit", event => {
+  event.preventDefault(); const minutes = sessionMinutes(Number($<HTMLSelectElement>("session-duration").value));
+  void run(async generation => {
+    const result = await rpc<unknown>({ type: "SET_DURATION", minutes });
+    if (!still(generation)) return;
+    settings = validateSettings(result); notice("Session length saved. It applies the next time you unlock; this session was not extended.");
+  });
+});
+$("cancel-touch").addEventListener("click", () => activePasskey?.abort());
+$("touch-setup").addEventListener("submit", event => {
+  event.preventDefault(); const passphrase = $<HTMLInputElement>("touch-passphrase").value; $<HTMLFormElement>("touch-setup").reset();
+  void run(async generation => {
+    if (!key || !vault || !vaultId) throw new Error("Unlock Hush with your passphrase before enabling Touch ID.");
+    const current = vault, id = vaultId, previous = enrollment, enrollmentId = crypto.randomUUID();
+    const controller = new AbortController(); activePasskey = controller; enrollingId = enrollmentId;
+    touchMessage = "Checking your vault passphrase before creating a passkey…"; renderSettings();
+    let attempted = false, persisted = false, secret: Uint8Array | undefined, verification: Uint8Array | undefined;
+    let prepared: CryptoKey | null = null;
+    const valid = () => still(generation) && !controller.signal.aborted && vaultId === id;
+    try {
+      prepared = await prepareTouchIdKey(current, passphrase);
+      if (!valid()) return;
+      attempted = true; touchMessage = `Creating “${passkeyLabel(enrollmentId)}”. Choose Apple Passwords / iCloud Keychain on this Mac, then use Touch ID.`; renderSettings();
+      const created = await createPasskey(id, enrollmentId, controller.signal); secret = created.secret;
+      if (!valid()) return;
+      if (!secret) {
+        touchMessage = "Use Touch ID to obtain this passkey's encryption secret. Hush will then verify it once more before enabling setup."; renderSettings();
+        secret = await getPasskeySecret(created.binding, controller.signal);
+        if (!valid()) return;
+      }
+      const wrapped = await sealPasskeyEnrollment(current, prepared, secret, created.binding);
+      prepared = null; secret.fill(0); secret = undefined;
+      if (!valid()) return;
+      touchMessage = "Use Touch ID once more to verify that the new passkey can unlock your vault. Setup is not enabled yet."; renderSettings();
+      verification = await getPasskeySecret(created.binding, controller.signal);
+      if (!valid()) return;
+      await unlockWithPasskey(current, wrapped, verification);
+      verification.fill(0); verification = undefined;
+      const latest = validateVault(await rpc<unknown>({ type: "READ_VAULT" }));
+      if (JSON.stringify([current.kdf, current.check]) !== JSON.stringify([latest.kdf, latest.check])) throw new Error("The vault changed during setup. Unlock it again before setting up Touch ID.");
+      if (!valid()) return;
+      const stored = await rpc<unknown>({ type: "SET_TOUCH_ID", enrollment: wrapped, expectedEnrollment: previous?.enrollmentId ?? null, vaultId: id, vaultCheck: current.check });
+      persisted = true;
+      if (!still(generation)) return;
+      enrollment = validatePasskeyEnrollment(stored); setupRequested = false;
+      touchMessage = "Touch ID enabled and verified. Keep your passphrase for recovery and backups.";
+      if (previous) touchMessage += ` The old “${passkeyLabel(previous.enrollmentId)}” passkey can be removed from its password manager.`;
+    } finally {
+      prepared = null; secret?.fill(0); verification?.fill(0);
+      if (enrollingId === enrollmentId) enrollingId = null;
+      if (activePasskey === controller) activePasskey = null;
+      if (!persisted && vaultId === id && !activePasskey) {
+        if (attempted) touchMessage = `${enrolled() ? "The current passkey setup is unchanged." : "Setup was not enabled."} If “${passkeyLabel(enrollmentId)}” was created, remove only that unused passkey from your password manager. Hush cannot delete it automatically.`;
+        else if (still(generation)) touchMessage = "Setup was not enabled. Confirm your vault passphrase to try again.";
+      }
+      renderSettings();
+    }
+  });
+});
+async function unlockPasskey(generation: number): Promise<void> {
+    if (!vault || !enrollment || !enrolled()) throw new Error("Use your passphrase and configure Touch ID for this vault.");
+    const expected = enrollment;
+    const controller = new AbortController(); activePasskey = controller;
+    touchMessage = "Use Touch ID with this vault's passkey to unlock this view."; renderSettings();
+    let secret: Uint8Array | undefined;
+    try {
+      secret = await getPasskeySecret(expected, controller.signal);
+      if (!still(generation) || controller.signal.aborted) return;
+      const current = validateVault(await rpc<unknown>({ type: "READ_VAULT" }));
+      await refreshPreferences();
+      if (!still(generation) || controller.signal.aborted || JSON.stringify(enrollment) !== JSON.stringify(expected)) return;
+      const unlocked = await unlockWithPasskey(current, expected, secret);
+      const latest = validateVault(await rpc<unknown>({ type: "READ_VAULT" }));
+      await refreshPreferences();
+      if (JSON.stringify([current.kdf, current.check]) !== JSON.stringify([latest.kdf, latest.check])) throw new Error("The vault changed while unlocking. Try again.");
+      if (!still(generation) || controller.signal.aborted || JSON.stringify(enrollment) !== JSON.stringify(expected)) return;
+      vault = latest; vaultId = expected.vaultId; beginUnlock(unlocked, "touchId"); await finishUnlock(generation);
+      if (still(generation)) touchMessage = "This view was unlocked with its passkey. Its fixed session is independent of other views.";
+    } catch (error) {
+      if (still(generation) && activePasskey === controller) touchMessage = error instanceof Error ? error.message : "Passkey unlock failed. Use your passphrase.";
+      throw error;
+    } finally { secret?.fill(0); if (activePasskey === controller) activePasskey = null; }
+}
+function authenticateOpening(): void {
+  openingAuthentication.consider({ ready: initialized, visible: document.visibilityState === "visible", focused: document.hasFocus(), eligible: !!vault && !key && enrolled(), busy });
+}
+$("touch-unlock").addEventListener("click", () => {
+  openingAuthentication.cancel();
+  void run(unlockPasskey);
+});
+async function disableTouchId(generation: number): Promise<void> {
+  const previous = enrollment;
+  if (!previous || !vaultId || !vault || !confirm(`Turn off Touch ID for this Hush vault? Your passphrase, conversations and backups are unchanged.\n\nThe saved “${passkeyLabel(previous.enrollmentId)}” passkey must be removed separately in your password manager.`)) return;
+  if (!still(generation)) return;
+  const id = vaultId;
+  await rpc({ type: "SET_TOUCH_ID", enrollment: null, expectedEnrollment: previous.enrollmentId, vaultId: id, vaultCheck: vault.check });
+  if (enrollment?.enrollmentId === previous.enrollmentId) {
+    enrollment = null;
+    if (authentication === "touchId") { lock(); notice("Touch ID is off. Unlock with your passphrase."); }
+  }
+  // Revocation may deliberately lock this view. Show only non-secret cleanup
+  // instructions without overwriting a newer vault/enrollment.
+  if (vaultId !== id || enrollment) return;
+  touchMessage = `Touch ID is off. Hush removed its local wrapped key. Remove “${passkeyLabel(previous.enrollmentId)}” from your password manager separately; other passkeys and backups are unchanged.`;
+  setupRequested = false; renderSettings();
+}
+$("touch-toggle").addEventListener("click", () => {
+  if (!checkExpiry() || busy || !initialized) return;
+  if (enrolled()) { void run(disableTouchId); return; }
+  if (!key) { notice("Unlock your vault with its passphrase, then turn on Touch ID to complete setup."); $("passphrase").focus(); return; }
+  setupRequested = true; touchMessage = "Confirm your passphrase below, then create and verify a passkey. Touch ID stays off until both steps succeed.";
+  renderSettings(); $("touch-passphrase").focus();
+});
+
+$("reconnect").addEventListener("click", () => void run(inspectSource));
+
+$("auth-form").addEventListener("submit", event => {
+  openingAuthentication.cancel();
+  event.preventDefault();
+  const passphrase = $<HTMLInputElement>("passphrase").value;
+  const confirmation = $<HTMLInputElement>("confirmation").value;
+  $<HTMLFormElement>("auth-form").reset();
+  void run(async generation => {
+    if (vault) {
+      const current = validateVault(await rpc<unknown>({ type: "READ_VAULT" }));
+      const unlocked = await unlockVault(current, passphrase);
+      const latest = validateVault(await rpc<unknown>({ type: "READ_VAULT" }));
+      if (JSON.stringify([current.kdf, current.check]) !== JSON.stringify([latest.kdf, latest.check])) throw new Error("The vault changed while unlocking. Try again.");
+      if (!still(generation)) return;
+      vault = latest; vaultId = await vaultIdentity(latest);
+      if (!still(generation)) return;
+      beginUnlock(unlocked, "passphrase");
+    } else {
+      if (passphrase !== confirmation) throw new Error("The passphrases do not match.");
+      const created = await createVault(passphrase);
+      if (!await commit(created.vault, null, generation)) return;
+      beginUnlock(created.key, "passphrase");
+    }
+    await finishUnlock(generation);
+  });
+});
+$("capture").addEventListener("click", () => void run(async generation => {
+  if (!key || sourceTab === null) throw new Error("Unlock the vault and open a supported chat first.");
+  cancelSave(); // A failed recapture must never leave an older snapshot savable.
+  let snapshot: Snapshot;
+  let coverage: "scanned" | "loaded";
+  $("capture-progress").hidden = false;
+  $("capture-status").textContent = "Preparing capture…";
+  const job = startCapture(sourceTab, ({ phase, count }) => {
+    if (still(generation) && activeCapture === job) $("capture-status").textContent = `${phase === "earlier" ? "Collecting earlier messages" : phase === "verifying" ? "Checking from beginning to end" : "Preparing capture"} · ${count} messages`;
+  });
+  activeCapture = job;
+  try { ({ snapshot, coverage } = await job.result); }
+  catch (error) {
+    if (still(generation) && key && activeCapture === job && error instanceof CaptureFailure && error.diagnostic) {
+      // Only the closed diagnostic schema crosses into the copyable report.
+      lastCaptureDiagnostic = captureDiagnosticText(error.diagnostic, chrome.runtime.getManifest().version);
+      $("capture-diagnostic-report").textContent = lastCaptureDiagnostic;
+      $("capture-diagnostic-status").textContent = ""; $("capture-diagnostic-status").hidden = true;
+      $("capture-diagnostic").hidden = false;
+    }
+    if (still(generation) && error instanceof Error && /connect|site access|source tab/i.test(error.message)) $("reconnect").hidden = false;
+    throw error;
+  } finally {
+    if (activeCapture === job) { activeCapture = null; $("capture-progress").hidden = true; }
+  }
+  if (!still(generation)) return;
+  showSnapshot(snapshot, coverage);
+}));
+function showSnapshot(snapshot: Snapshot, coverage: "scanned" | "loaded"): void {
+  const body = validateConversation({ version: snapshot.version, sourceUrl: snapshot.sourceUrl, messages: snapshot.messages });
+  pending = { ...snapshot, ...body }; pendingCoverage = coverage;
+  $<HTMLInputElement>("chat-title").value = snapshot.suggestedTitle;
+  const provider = providerForUrl(body.sourceUrl)!;
+  $("snapshot-info").textContent = coverage === "scanned"
+    ? `${body.messages.length} messages collected in a top-to-bottom pass through ${providerName(provider)}. Check the beginning, end and authors before saving. History the site cannot display is not recoverable.`
+    : `${body.messages.length} loaded messages from ${providerName(provider)}. Check the authors and preview before saving.`;
+  renderConversation($("preview-content"), body, provider);
+  const manual = snapshot.mode !== "temporary";
+  $("manual-row").hidden = !manual;
+  $<HTMLInputElement>("manual-confirm").required = manual;
+  $<HTMLInputElement>("manual-confirm").checked = false;
+  $("save-panel").hidden = false;
+  $("chat-title").focus();
+}
+$("save-form").addEventListener("submit", event => {
+  event.preventDefault();
+  void run(async generation => {
+    if (!key || !vault || !pending) throw new Error("Capture a chat and unlock the vault first.");
+    if (pending.mode !== "temporary" && !$<HTMLInputElement>("manual-confirm").checked) throw new Error("Confirm manual saving when temporary mode is not detected.");
+    const current = vault;
+    const next = await addConversation(current, key, $<HTMLInputElement>("chat-title").value, {
+      version: pending.version, sourceUrl: pending.sourceUrl, messages: pending.messages,
+    });
+    if (!await commit(next, current.revision, generation)) return;
+    cancelSave(); notice("Saved locally. Message contents are encrypted; the title stays searchable.");
+  });
+});
+$("rename-record").addEventListener("click", () => {
+  if (!checkExpiry() || busy || !key || !vault || !selectedId) return;
+  const record = vault.records.find(entry => entry.meta.id === selectedId);
+  if (!record) return;
+  notice("");
+  $<HTMLInputElement>("rename-title").value = record.meta.title;
+  $("rename-form").hidden = false;
+  $("rename-record").setAttribute("aria-expanded", "true");
+  $("rename-title").focus();
+  $<HTMLInputElement>("rename-title").select();
+});
+$("cancel-rename").addEventListener("click", () => { cancelRename(); $("rename-record").focus(); });
+$("rename-form").addEventListener("keydown", event => {
+  if (event.key === "Escape" && !busy) {
+    event.preventDefault(); cancelRename(); $("rename-record").focus();
+  }
+});
+$("rename-form").addEventListener("submit", event => {
+  event.preventDefault();
+  void run(async generation => {
+    if (!key || !vault || !selectedId) throw new Error("Unlock the vault and open a saved transcript first.");
+    const current = vault;
+    const id = selectedId;
+    const next = await renameConversation(current, key, id, $<HTMLInputElement>("rename-title").value);
+    if (!await commit(next, current.revision, generation)) return;
+    // Closing the reader during encryption must not reopen it or restore its title.
+    if (selectedId === id) $("reader-title").textContent = next.records.find(record => record.meta.id === id)!.meta.title;
+    cancelRename();
+    notice("Transcript renamed. The new title stays searchable.");
+  });
+});
+function requestDelete(id: string): void {
+  void run(async generation => {
+    if (!key || !vault) return;
+    const current = vault;
+    const record = current.records.find(entry => entry.meta.id === id);
+    if (!record) return;
+    if (!confirm(`Delete “${record.meta.title}” from this vault?\n\nThis cannot be undone here. Exported backups are not deleted.`)) return;
+    const next = { ...current, revision: crypto.randomUUID(), records: current.records.filter(entry => entry.meta.id !== id) };
+    if (!await commit(next, current.revision, generation)) return;
+    if (selectedId === id) closeReader();
+    notice("Conversation deleted from this vault. Exported backups are unchanged.");
+  });
+}
+$("delete-record").addEventListener("click", () => { if (selectedId) requestDelete(selectedId); });
+$("export").addEventListener("click", () => {
+  if (!vault) return;
+  const blob = new Blob([JSON.stringify(vault)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a"); link.href = url;
+  link.download = `hush-${new Date().toISOString().slice(0, 10)}.hush.json`;
+  document.body.append(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  notice("Backup contains encrypted messages and readable titles/provider. Keep its passphrase safe. A cloud-backed download folder may sync this file.");
+});
+$("restore").addEventListener("click", () => { $("restore-panel").hidden = false; $("restore-panel").scrollIntoView({ block: "nearest" }); });
+$("cancel-restore").addEventListener("click", () => { $("restore-panel").hidden = true; $<HTMLFormElement>("restore-form").reset(); });
+$("restore-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const file = $<HTMLInputElement>("backup-file").files?.[0];
+  const passphrase = $<HTMLInputElement>("backup-password").value;
+  const confirmed = $<HTMLInputElement>("replace-confirm").checked;
+  $<HTMLInputElement>("backup-password").value = "";
+  void run(async generation => {
+    if (!file || !confirmed) throw new Error("Choose a backup and confirm replacement first.");
+    if (file.size > MAX_VAULT_BYTES) throw new Error("This backup exceeds the 8 MiB vault limit.");
+    const imported = validateVault(JSON.parse(await file.text()));
+    const importedKey = await verifyBackup(imported, passphrase);
+    if (!still(generation)) return;
+    const expected = vault?.revision ?? null;
+    if (!await commit({ ...imported, revision: crypto.randomUUID() }, expected, generation)) return;
+    closeReader(); cancelSave(); beginUnlock(importedKey, "passphrase");
+    $("restore-panel").hidden = true; $<HTMLFormElement>("restore-form").reset();
+    notice("Backup verified and restored locally. The vault is unlocked.");
+  });
+});
+$("lock").addEventListener("click", () => { lock(); notice("Locked. Titles remain searchable; messages require your passphrase."); });
+$("cancel-capture").addEventListener("click", () => activeCapture?.cancel());
+$("clear-capture-diagnostic").addEventListener("click", clearCaptureDiagnostic);
+$("copy-capture-diagnostic").addEventListener("click", () => void run(async generation => {
+  if (!key || !lastCaptureDiagnostic) return;
+  const report = lastCaptureDiagnostic;
+  try { await navigator.clipboard.writeText(report); }
+  catch { throw new Error("Could not copy. Expand Review structure-only report and copy it manually."); }
+  if (!still(generation) || !key || lastCaptureDiagnostic !== report) return;
+  $("capture-diagnostic-status").textContent = "Diagnostic copied. Share it only if you choose; Hush sent nothing.";
+  $("capture-diagnostic-status").hidden = false;
+}));
+$("cancel-save").addEventListener("click", cancelSave);
+$("close-reader").addEventListener("click", closeReader);
+$("search").addEventListener("input", renderList);
+window.addEventListener("pagehide", lock);
+for (const type of ["pointerdown", "keydown", "click", "submit"]) document.addEventListener(type, event => {
+  if (!checkExpiry()) { event.preventDefault(); event.stopImmediatePropagation(); }
+}, { capture: true });
+window.addEventListener("focus", () => { checkExpiry(); authenticateOpening(); });
+window.addEventListener("pageshow", () => { checkExpiry(); authenticateOpening(); });
+document.addEventListener("visibilitychange", () => { checkExpiry(); authenticateOpening(); });
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes[SETTINGS_KEY]) {
+    try { settings = validateSettings(changes[SETTINGS_KEY].newValue); } catch { settings = { version: 1, sessionMinutes: 5 }; }
+  }
+  if (changes[PASSKEY_KEY]) {
+    const previous = JSON.stringify(enrollment);
+    try { enrollment = validatePasskeyEnrollment(changes[PASSKEY_KEY].newValue); } catch { enrollment = null; }
+    if (previous !== JSON.stringify(enrollment) && enrollment?.enrollmentId !== enrollingId) {
+      touchMessage = enrollment ? "Passkey settings changed. Use your passphrase if the saved passkey no longer works." : "Touch ID is off for this vault.";
+      setupRequested = false; activePasskey?.abort();
+      if (authentication === "touchId") { lock(); notice("Touch ID settings changed. Unlock this view again."); }
+    }
+  }
+  if (changes.quietVault && vault) {
+    try {
+      const next = changes.quietVault.newValue ? validateVault(changes.quietVault.newValue) : null;
+      if (next?.revision !== ownCommit && JSON.stringify([next?.kdf, next?.check]) !== JSON.stringify([vault.kdf, vault.check])) {
+        lock(); vault = next; vaultId = null; touchMessage = "";
+        notice("The vault was replaced in another view. Unlock it again.");
+        const current = next;
+        if (current) void vaultIdentity(current).then(id => { if (vault === current) { vaultId = id; render(); } });
+      }
+    } catch { lock(); notice("The local vault changed unexpectedly. Reopen Hush; no data was overwritten.", true); }
+  }
+  renderSettings();
+});
+
+async function initialize(): Promise<void> {
+  render();
+  try {
+    const explicit = params.get("sourceTab");
+    if (explicit && /^\d+$/.test(explicit) && Number.isSafeInteger(Number(explicit))) sourceTab = Number(explicit);
+    else {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (tab?.id !== undefined && tab.url && providerForUrl(tab.url)) sourceTab = tab.id;
+    }
+    if (sourceTab !== null && params.get("view") !== "full") {
+      void rpc({ type: "VAULT_OPENED", tabId: sourceTab }).catch(() => undefined);
+    }
+    const stored = await rpc<unknown>({ type: "READ_VAULT" });
+    vault = stored === null ? null : validateVault(stored);
+    vaultId = vault ? await vaultIdentity(vault) : null;
+    try { await refreshPreferences(); }
+    catch { settings = { version: 1, sessionMinutes: 5 }; enrollment = null; notice("Settings could not be read. Passphrase unlock is available with a 5-minute session.", true); }
+    if (sourceTab === null) $("source-status").textContent = "Open ChatGPT, Claude or Gemini and use the Hush button to save a chat.";
+    else await inspectSource();
+    const handoff = params.get("handoff");
+    if (handoff) {
+      try {
+        const hasState = await receiveViewState(handoff, vault?.kdf.salt ?? null,
+          value => { incomingView = value; },
+          () => { lock(); notice("View change cancelled. No preview was saved."); });
+        if (hasState) notice("Unlock to restore your unsaved preview and title. Nothing has been saved to the vault.");
+      } catch (error) { openingAuthentication.cancel(); incomingView = null; notice(error instanceof Error ? error.message : "Could not receive the unsaved view.", true); }
+    }
+    initialized = true; render(); authenticateOpening();
+  } catch (error) {
+    notice(error instanceof Error ? error.message : "Could not load the local vault.", true);
+    $("source-status").textContent = "Local storage could not be read. No data has been overwritten.";
+  }
+}
+void initialize();

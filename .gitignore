@@ -1,0 +1,45 @@
+# Reproducible dependencies and generated output
+node_modules/
+dist/
+test-results/
+playwright-report/
+coverage/
+.build/
+build/
+__pycache__/
+*.py[cod]
+*.dSYM/
+*.tsbuildinfo
+.DS_Store
+
+# Local records, tool state and credentials are never publication inputs.
+# Keep private notes outside this directory; these rules are a second guard.
+diagnostics/
+/scripts/compare-popup-opening.mjs
+private/
+local/
+.agent-fixes/
+.agents/
+.af/
+.pi/
+.claude/
+.codex/
+AGENTS.md
+CLAUDE.md
+.env
+.env.*
+*.log
+*.jsonl
+*.har
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.quiet-vault.json
+*.hush.json
+*.provisionprofile
+*.p12
+*.p8
+*.cer
+*.pem
+*.key

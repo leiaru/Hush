@@ -1,0 +1,29 @@
+import { validateVault } from "./schema";
+import type { Vault } from "./schema";
+
+export interface VaultStorage { read(): Promise<unknown | null>; write(vault: Vault): Promise<void> }
+
+// Serialize across all popups/tabs in the service worker. Compare revisions to
+// reject stale writes instead of silently losing another window's saved chat.
+export function createVaultStore(storage: VaultStorage) {
+  let queue: Promise<unknown> = Promise.resolve();
+  return {
+    async read(): Promise<Vault | null> {
+      const value = await storage.read();
+      return value == null ? null : validateVault(value);
+    },
+    commit(input: unknown, expectedRevision: string | null): Promise<Vault> {
+      const operation = queue.then(async () => {
+        const vault = validateVault(input);
+        const current = await storage.read();
+        const revision = current == null ? null : validateVault(current).revision;
+        if (revision !== expectedRevision) throw new Error("The vault changed in another window. Reopen this panel and unlock again before saving.");
+        if (vault.revision === revision) throw new Error("A vault update needs a fresh revision.");
+        await storage.write(vault);
+        return vault;
+      });
+      queue = operation.catch(() => undefined);
+      return operation;
+    },
+  };
+}

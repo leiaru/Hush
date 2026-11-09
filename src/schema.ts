@@ -1,0 +1,128 @@
+import { providerForUrl } from "./sites";
+import type { Provider } from "./sites";
+
+// Stable v1 wire identifier: preserve compatibility with backups made before the Hush rename.
+export const FORMAT = "quiet-vault";
+export const ITERATIONS = 600_000;
+export const MAX_VAULT_BYTES = 8 * 1024 * 1024;
+export const MAX_CHAT_BYTES = 1024 * 1024;
+export const MAX_MESSAGES = 2000;
+export const MAX_RECORDS = 1000;
+export const MAX_TITLE = 200;
+// Keep the existing profile's storage entry; branding is not a storage migration.
+export const STORAGE_KEY = "quietVault";
+
+export type MessageFormat = "plain" | "markdown";
+// Version 1 bodies have no format and are always rendered literally. Version 2
+// requires an explicit format per message; only the encrypted body changes.
+export interface Message { role: "user" | "assistant"; content: string; format?: MessageFormat }
+export interface Conversation { version: 1 | 2; sourceUrl: string; messages: Message[] }
+export interface Snapshot extends Conversation { provider: Provider; mode: "temporary" | "regular" | "unknown"; suggestedTitle: string }
+export interface Sealed { iv: string; ciphertext: string }
+export interface Metadata { id: string; title: string; provider: Provider; savedAt: string; messageCount: number }
+export interface RecordEntry { meta: Metadata; sealed: Sealed }
+export interface Kdf { algorithm: "PBKDF2-SHA-256"; iterations: typeof ITERATIONS; salt: string }
+export interface Vault { format: typeof FORMAT; version: 1; revision: string; kdf: Kdf; check: Sealed; records: RecordEntry[] }
+
+export function requireValue(condition: unknown, message = "Invalid or unsupported vault file."): asserts condition {
+  if (!condition) throw new Error(message);
+}
+function object(value: unknown): Record<string, unknown> {
+  requireValue(value && typeof value === "object" && !Array.isArray(value));
+  return value as Record<string, unknown>;
+}
+function fields(value: Record<string, unknown>, keys: string[]): void {
+  requireValue(Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)));
+}
+function string(value: unknown, max: number): string {
+  requireValue(typeof value === "string" && value.length > 0 && value.length <= max);
+  return value;
+}
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+export function base64ToBytes(value: string): Uint8Array<ArrayBuffer> {
+  requireValue(value.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(value));
+  return Uint8Array.from(atob(value), char => char.charCodeAt(0));
+}
+function base64(value: unknown, minBytes: number, maxBytes: number): string {
+  const result = string(value, Math.ceil(maxBytes / 3) * 4);
+  const bytes = base64ToBytes(result);
+  requireValue(bytes.length >= minBytes && bytes.length <= maxBytes);
+  requireValue(bytesToBase64(bytes) === result);
+  return result;
+}
+function sealed(value: unknown, maxBytes: number): Sealed {
+  const entry = object(value);
+  fields(entry, ["iv", "ciphertext"]);
+  return { iv: base64(entry.iv, 12, 12), ciphertext: base64(entry.ciphertext, 16, maxBytes) };
+}
+export function cleanTitle(title: string): string {
+  const result = title.trim();
+  requireValue(result.length > 0 && result.length <= MAX_TITLE, `Choose a title between 1 and ${MAX_TITLE} characters.`);
+  return result;
+}
+function uuid(value: unknown): string {
+  const result = string(value, 36);
+  requireValue(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(result));
+  return result;
+}
+function metadata(value: unknown): Metadata {
+  const meta = object(value);
+  fields(meta, ["id", "title", "provider", "savedAt", "messageCount"]);
+  requireValue(meta.provider === "chatgpt" || meta.provider === "claude" || meta.provider === "gemini");
+  const savedAt = string(meta.savedAt, 30);
+  requireValue(Number.isFinite(Date.parse(savedAt)) && new Date(savedAt).toISOString() === savedAt);
+  requireValue(Number.isSafeInteger(meta.messageCount) && Number(meta.messageCount) > 0 && Number(meta.messageCount) <= MAX_MESSAGES);
+  const title = string(meta.title, MAX_TITLE);
+  requireValue(cleanTitle(title) === title);
+  return { id: uuid(meta.id), title, provider: meta.provider, savedAt, messageCount: Number(meta.messageCount) };
+}
+export function validateConversation(value: unknown): Conversation {
+  const body = object(value);
+  fields(body, ["version", "sourceUrl", "messages"]);
+  requireValue(body.version === 1 || body.version === 2, "This conversation uses an unsupported message format.");
+  const sourceUrl = string(body.sourceUrl, 4096);
+  requireValue(providerForUrl(sourceUrl), "The snapshot is not from a supported chat site.");
+  requireValue(Array.isArray(body.messages) && body.messages.length > 0 && body.messages.length <= MAX_MESSAGES, "No supported messages found, or the chat is too large.");
+  const messages = body.messages.map(value => {
+    const message = object(value);
+    fields(message, body.version === 1 ? ["role", "content"] : ["role", "content", "format"]);
+    requireValue(message.role === "user" || message.role === "assistant");
+    const result: Message = { role: message.role, content: string(message.content, MAX_CHAT_BYTES) };
+    if (body.version === 2) {
+      requireValue(message.format === "plain" || message.format === "markdown", "Unsupported message formatting.");
+      result.format = message.format;
+    }
+    return result;
+  });
+  const result: Conversation = { version: body.version, sourceUrl, messages };
+  requireValue(new TextEncoder().encode(JSON.stringify(result)).length <= MAX_CHAT_BYTES, "This snapshot exceeds the 1 MiB text limit.");
+  return result;
+}
+export function validateVault(value: unknown): Vault {
+  requireValue(new TextEncoder().encode(JSON.stringify(value)).length <= MAX_VAULT_BYTES, "The vault exceeds the 8 MiB local storage limit. Export a backup and remove older snapshots.");
+  const input = object(value);
+  fields(input, ["format", "version", "revision", "kdf", "check", "records"]);
+  requireValue(input.format === FORMAT && input.version === 1);
+  const kdf = object(input.kdf);
+  fields(kdf, ["algorithm", "iterations", "salt"]);
+  requireValue(kdf.algorithm === "PBKDF2-SHA-256" && kdf.iterations === ITERATIONS);
+  requireValue(Array.isArray(input.records) && input.records.length <= MAX_RECORDS);
+  const records = input.records.map(value => {
+    const record = object(value);
+    fields(record, ["meta", "sealed"]);
+    return { meta: metadata(record.meta), sealed: sealed(record.sealed, MAX_CHAT_BYTES + 16) };
+  });
+  const check = sealed(input.check, 256);
+  requireValue(new Set(records.map(record => record.meta.id)).size === records.length);
+  const nonces = [check.iv, ...records.map(record => record.sealed.iv)];
+  requireValue(new Set(nonces).size === nonces.length, "The vault contains repeated encryption nonces.");
+  return {
+    format: FORMAT, version: 1, revision: uuid(input.revision),
+    kdf: { algorithm: "PBKDF2-SHA-256", iterations: ITERATIONS, salt: base64(kdf.salt, 32, 32) },
+    check, records,
+  };
+}

@@ -1,0 +1,54 @@
+<!--
+  Synthetic fixture for ChatGPT user-bubble and DIL assistant-reply hierarchies.
+  Text and IDs are synthetic. Presence-only attributes stay empty; in particular
+  data-conversation-role and data-talvt-turn-state are NOT assigned role values.
+  Generated CSS class names are intentionally absent. Inline display declarations
+  exercise nested flex and display:contents wrappers. The enclosing turn tests
+  rejection of text outside positively recognized message roots.
+-->
+<div data-talvt-turn-state>
+  <div class="flex flex-col gap-3" style="display:flex;flex-direction:column">
+    <div style="display:contents">
+      <div class="group/user-message" data-chatgpt-search-unit-key="synthetic-user" data-chatgpt-search-message-ids="synthetic-user">
+        <div data-content-search-unit-key="synthetic-user">
+          <div class="group/user-message">
+            <div data-user-message-bubble>
+              <div class="flex flex-col items-end">
+                <div class="relative text-size-chat">
+                  <div data-search-result-target>
+                    <div><div class="text-size-chat whitespace-pre-wrap" dir="auto">**literal user text**
+  keep indentation</div></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div style="display:contents">
+      <div data-content-search-unit-key="synthetic-assistant" data-chatgpt-search-unit-key="synthetic-assistant" data-chatgpt-search-message-ids="synthetic-assistant">
+        <h4 class="sr-only m-0 select-none" data-conversation-role tabindex="-1">Synthetic speaker label</h4>
+        <div>
+          <div class="group flex min-w-0 flex-col" data-chatgpt-selection-conversation-id="synthetic-chat" data-chatgpt-selection-message-id="synthetic-assistant" style="display:flex;flex-direction:column">
+            <div data-selected-text-overlay-target dir="auto" data-markdown-text-style>
+              <div class="my-4 first:mt-0 last:mb-0 empty:hidden" data-dil-source-message-id="synthetic-assistant" data-chatgpt-copy-reference data-markdown-copy>
+                <div>
+                  <div hidden>Hidden duplicate prose</div>
+                  <div class="relative" data-theme>
+                    <div dir="auto" data-d-inline-reveal data-d-direction data-dil-message-id="synthetic-assistant" style="display:flex;flex-direction:column">
+                      <p data-d-text-flow data-d-component><span data-d-text-flow data-d-stream-word>Words</span><span data-d-text-flow data-d-stream-word> stay</span><span data-d-text-flow data-d-stream-word> together.</span></p>
+                      <p data-d-text-flow data-d-component>Second paragraph.</p>
+                      <h2 data-d-text-flow data-d-component data-d-size data-d-weight>Observed heading</h2>
+                      <p data-d-text-flow data-d-component>Last paragraph.</p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
