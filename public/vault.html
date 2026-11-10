@@ -55,7 +55,7 @@
     </section>
     <section id="capture-progress" class="card" aria-label="Capture progress" hidden>
       <p id="capture-status" role="status" aria-live="polite">Preparing capture…</p>
-      <p class="hint">Hush will scroll through ChatGPT, then return to your position. Please don’t scroll or type in the chat during capture. Nothing is saved yet.</p>
+      <p id="capture-guidance" class="hint">Please don’t scroll or type in the chat during capture. Nothing is saved yet.</p>
       <button id="cancel-capture" class="subtle" type="button">Cancel capture</button>
     </section>
     <section id="auth" class="card" aria-labelledby="auth-title">
@@ -81,7 +81,7 @@
           <div id="preview-content" class="conversation"></div>
         </section>
         <label id="manual-row" class="check-row" hidden><input id="manual-confirm" type="checkbox" data-task> Temporary mode could not be confirmed. Save this chat anyway.</label>
-        <p class="hint">Only loaded text is captured. Attachments, images, artifacts, and messages not loaded in the page are not included. Saving creates a local copy even if the provider later deletes the chat.</p>
+        <p class="hint">Review every message and image. Supported Gemini uploads are saved as page-available still images, not guaranteed original files or original resolution. Other attachment contents and unavailable history are not recovered. Saving creates a local copy even if the provider later deletes the chat.</p>
         <button class="primary" type="submit" data-task>Encrypt & save</button>
       </form>
     </section>

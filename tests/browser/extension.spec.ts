@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { createVault as createEncryptedVault, addConversation } from "../../src/crypto";
 import { validateVault } from "../../src/schema";
 import { installFakePasskeys } from "../helpers/passkey";
+import { syntheticImage } from "../helpers/images";
 const fakePair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
 const fakeJwk = await crypto.subtle.exportKey("jwk", fakePair.privateKey);
 
@@ -81,7 +82,7 @@ async function captureReply(source: Page) {
     return chrome.tabs.sendMessage(tab.id!, { type: "CAPTURE_CHAT" }, { frameId: 0 });
   }, source.url());
 }
-async function vaultPage(source?: Page): Promise<Page> {
+async function vaultPage(source?: Page, readyTimeout = 5000): Promise<Page> {
   let query = "view=full";
   if (source) {
     const tabId = await worker.evaluate(async url => (await chrome.tabs.query({})).find(tab => tab.url === url)?.id, source.url());
@@ -101,7 +102,7 @@ async function vaultPage(source?: Page): Promise<Page> {
     } });
   });
   await page.goto(`chrome-extension://${extensionId}/vault.html?${query}`);
-  await expect(page.locator("#auth-submit")).toBeEnabled();
+  await expect(page.locator("#auth-submit")).toBeEnabled({ timeout: readyTimeout });
   await expect(page.getByRole("heading", { name: "Hush", exact: true })).toBeVisible();
   await expect(page).toHaveTitle("Hush — local chat archive");
   return page;
@@ -218,6 +219,224 @@ async function inspectMode(source: Page): Promise<string> {
     return (await chrome.tabs.sendMessage(tab.id!, { type: "INSPECT_CHAT" }, { frameId: 0 })).value.mode;
   }, source.url());
 }
+
+async function geminiImages(source: Page): Promise<void> {
+  await source.evaluate(async data => {
+    const turn = document.querySelector(".conversation-container")!;
+    const second = turn.cloneNode(true) as Element; turn.parentElement!.append(second);
+    second.querySelector(".query-text")!.remove();
+    for (const [index, item] of [turn, second].entries()) {
+      const region = item.querySelector("user-query-content .file-preview-container")!;
+      region.innerHTML = '<user-query-file-carousel><div class="scrollable-area"><div></div></div></user-query-file-carousel>';
+      for (let i = 0; i <= index; i++) {
+        const card = document.createElement("user-query-file-preview");
+        card.innerHTML = '<div class="file-preview-container"><button class="preview-image-button"><img class="preview-image" alt="Uploaded image preview"></button></div>';
+        region.querySelector(".scrollable-area > div")!.append(card);
+        const img = card.querySelector("img")!; img.src = `data:image/png;base64,${data}`; await img.decode();
+      }
+    }
+  }, syntheticImage(160, 120).data);
+}
+
+async function readImageCopies(page: Page, selector: string): Promise<string[]> {
+  const images = page.locator(selector), copies: string[] = [];
+  for (let index = 0; index < await images.count(); index++) {
+    const image = images.nth(index); await image.scrollIntoViewIfNeeded();
+    await expect(image).toHaveAttribute("src", /^data:image\/png;base64,/);
+    copies.push(await image.evaluate(async node => {
+      const image = node as HTMLImageElement; await image.decode();
+      if (image.naturalWidth !== 160 || image.naturalHeight !== 120) throw new Error("Unexpected synthetic image size");
+      return image.src;
+    }));
+  }
+  return copies;
+}
+
+test("Gemini images remain local through preview, save, rename, lock and encrypted backup restore", async () => {
+  const source = await geminiSite(); await geminiImages(source);
+  const page = await vaultPage(source); await create(page); const before = await stored();
+  const requests: string[] = []; page.on("request", request => { if (/^https?:/.test(request.url())) requests.push(request.url()); });
+  await page.locator("#capture").click();
+  await expect(page.locator("#preview-content img")).toHaveCount(3);
+  await expect(page.locator("#preview-content .message-author h3")).toHaveText(["You", "Gemini", "You", "Gemini"]);
+  expect(await stored()).toEqual(before);
+  const copies = await readImageCopies(page, "#preview-content img");
+  expect(copies[0]).toBe(copies[1]); expect(copies[1]).toBe(copies[2]);
+  await expect(page.locator("#preview-content .message-image").first()).toContainText("page-available still copy");
+  await page.getByRole("button", { name: "View actual size", exact: true }).first().click();
+  await expect(page.getByRole("button", { name: "Fit image", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await source.evaluate(() => document.querySelectorAll("user-query-file-preview").forEach(card => card.remove()));
+  await page.locator("#chat-title").fill("Image archive"); await page.getByRole("button", { name: "Encrypt & save" }).click();
+  await expect(page.locator("#notice")).toContainText("Saved locally");
+  expect(JSON.stringify(await stored())).not.toContain(copies[0]!.slice(22));
+  await page.locator(".record").click(); await expect(page.locator("#read-content img")).toHaveCount(3);
+  await page.locator("#rename-record").click(); await page.locator("#rename-title").fill("Renamed images");
+  await page.getByRole("button", { name: "Save title", exact: true }).click();
+  await expect(page.locator("#reader-title")).toHaveText("Renamed images");
+  const downloadEvent = page.waitForEvent("download"); await page.locator("#export").click();
+  const bytes = await readFile((await (await downloadEvent).path())!);
+  expect(bytes.toString()).not.toContain(copies[0]!.slice(22));
+  await page.locator("#lock").click(); await expect(page.locator("#read-content img, #preview-content img")).toHaveCount(0);
+  await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await page.locator("#restore").click();
+  await page.locator("#backup-file").setInputFiles({ name: "synthetic-images.hush.json", mimeType: "application/json", buffer: bytes });
+  await page.locator("#backup-password").fill(password); await page.locator("#replace-confirm").check();
+  await page.getByRole("button", { name: "Verify & restore" }).click();
+  await expect(page.locator("#notice")).toContainText("Backup verified and restored");
+  await page.locator(".record").click();
+  await expect(page.locator("#read-content img")).toHaveCount(3);
+  expect(await readImageCopies(page, "#read-content img")).toEqual(copies);
+  await page.locator("#read-content img").first().scrollIntoViewIfNeeded();
+  await expect(page.locator("#read-content img").first()).toHaveAttribute("src", /^data:image\/png;base64,/);
+  await page.setViewportSize({ width: 480, height: 900 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: "test-results/hush-images.png", fullPage: true });
+  expect(requests).toEqual([]);
+});
+
+for (const action of ["lock", "expire", "cancel-preview", "close-reader"] as const) test(`lazy archived images cannot outlive ${action}`, async () => {
+  const source = await geminiSite(); await geminiImages(source);
+  const page = await vaultPage(source); await create(page);
+  await page.locator("#capture").click(); await expect(page.locator("#preview-content img")).toHaveCount(3);
+  let selector = "#preview-content img";
+  if (action === "close-reader") {
+    await page.getByRole("button", { name: "Encrypt & save" }).click(); await expect(page.locator("#notice")).toContainText("Saved locally");
+    await page.locator(".record").click(); selector = "#read-content img";
+    await expect(page.locator(selector)).toHaveCount(3);
+  }
+  const before = await stored(), first = page.locator(selector).first();
+  await first.scrollIntoViewIfNeeded(); await expect(first).toHaveAttribute("src", /^data:image\/png;base64,/);
+  await first.evaluate(image => (image as HTMLImageElement).decode());
+  await page.evaluate(selector => { (window as any).retainedImages = Array.from(document.querySelectorAll(selector)); }, selector);
+  if (action === "lock") await page.locator("#lock").click();
+  if (action === "cancel-preview") await page.locator("#cancel-save").click();
+  if (action === "close-reader") await page.locator("#close-reader").click();
+  if (action === "expire") await page.evaluate(() => {
+    const expired = Date.now() + 61 * 60_000; Date.now = () => expired;
+    // No click/key or expiry timer: the deferred viewport callback must check expiry.
+    const pane = document.getElementById("preview-content")!; pane.scrollTop = pane.scrollHeight;
+  });
+  await expect(page.locator(selector)).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).retainedImages.every((image: HTMLImageElement) => !image.isConnected && !image.hasAttribute("src") && image.onload === null && image.onerror === null))).toBe(true);
+  expect(await stored()).toEqual(before);
+  if (action === "lock" || action === "expire") await expect(page.locator("#lock-state")).toHaveText("LOCKED");
+});
+
+test("large Gemini image captures cross the message ceiling and both authenticated view directions without loss", async () => {
+  test.setTimeout(360_000);
+  const source = await geminiSite();
+  const generated = await source.evaluate(async () => {
+    const canvas = document.createElement("canvas"); canvas.width = 1400; canvas.height = 1400;
+    const ctx = canvas.getContext("2d")!, pixels = ctx.createImageData(canvas.width, canvas.height);
+    let seed = 123456789;
+    for (let index = 0; index < pixels.data.length; index++) {
+      seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+      pixels.data[index] = index % 4 === 3 ? 255 : seed & 255;
+    }
+    ctx.putImageData(pixels, 0, 0);
+    const pixel = Array.from(ctx.getImageData(23, 31, 1, 1).data);
+    const data = canvas.toDataURL("image/png"), bytes = atob(data.split(",")[1]!).length;
+    const count = Math.floor(58 * 1024 * 1024 / bytes);
+    const region = document.querySelector("user-query-content .file-preview-container")!;
+    region.innerHTML = '<user-query-file-carousel><div class="scrollable-area"><div></div></div></user-query-file-carousel>';
+    for (let index = 0; index < count; index++) {
+      const card = document.createElement("user-query-file-preview");
+      card.innerHTML = '<div class="file-preview-container"><button class="preview-image-button"><img class="preview-image" alt="Uploaded image preview"></button></div>';
+      region.querySelector(".scrollable-area > div")!.append(card);
+      const image = card.querySelector("img")!; image.src = data; await image.decode();
+    }
+    return { count, bytes: bytes * count, pixel };
+  });
+  expect(generated.bytes).toBeGreaterThan(48 * 1024 * 1024); expect(generated.bytes).toBeLessThan(64 * 1024 * 1024);
+  let page = await vaultPage(source); await create(page);
+  const controller = await vaultPage(source), before = await stored();
+  await page.evaluate(() => {
+    const original = chrome.runtime.connect.bind(chrome.runtime);
+    const stats = { bytes: 0, frames: 0, maximum: 0 }; (window as any).captureFrames = stats;
+    chrome.runtime.connect = ((options: chrome.runtime.ConnectInfo) => {
+      const port = original(options);
+      if (options.name === "HUSH_CAPTURE") port.onMessage.addListener(message => {
+        if (message.type === "JSON_BEGIN") stats.bytes = message.bytes;
+        if (message.type.startsWith("JSON_")) { stats.frames++; stats.maximum = Math.max(stats.maximum, JSON.stringify(message).length); }
+      });
+      return port;
+    }) as typeof chrome.runtime.connect;
+  });
+  await page.locator("#capture").click();
+  await expect(page.locator("#preview-content img")).toHaveCount(generated.count, { timeout: 90_000 });
+  const frames = await page.evaluate(() => (window as any).captureFrames);
+  expect(frames.bytes).toBeGreaterThan(64 * 1024 * 1024); expect(frames.frames).toBeGreaterThan(64); expect(frames.maximum).toBeLessThan(8 * 1024 * 1024);
+  expect(await stored()).toEqual(before);
+  await source.locator("user-query-file-preview").evaluateAll(cards => cards.forEach(card => card.remove()));
+  await Promise.all([page.waitForEvent("close", { timeout: 120_000 }), page.getByRole("button", { name: "Return to toolbar popup", exact: true }).click()]);
+  await expect.poll(async () => (await popupState(controller))?.ready, { timeout: 90_000 }).toBe(true);
+  expect((await popupState(controller))?.locked).toBe("LOCKED"); expect((await popupState(controller))?.preview).toBe(0);
+  await popupAction(controller, { fill: { "#passphrase": password }, submit: "#auth-form" });
+  const popupImages = () => controller.evaluate(() => chrome.extension.getViews({ type: "popup" })[0]?.document.querySelectorAll("#preview-content img").length ?? 0);
+  await expect.poll(popupImages, { timeout: 90_000 }).toBe(generated.count); expect(await stored()).toEqual(before);
+  const opened = context.waitForEvent("page"); await popupAction(controller, { click: "#expand" }); page = await opened;
+  await expect(page.locator("#auth-submit")).toBeEnabled({ timeout: 90_000 });
+  await expect(page.locator("#lock-state")).toHaveText("LOCKED"); await expect(page.locator("#preview-content img")).toHaveCount(0);
+  await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await expect(page.locator("#preview-content img")).toHaveCount(generated.count, { timeout: 90_000 });
+  await page.locator("#chat-title").fill("Large image snapshot"); await page.getByRole("button", { name: "Encrypt & save" }).click();
+  await expect(page.locator("#notice")).toContainText("Saved locally", { timeout: 90_000 });
+  await page.locator(".record").click(); await expect(page.locator("#read-content img")).toHaveCount(generated.count, { timeout: 90_000 });
+  const last = page.locator("#read-content img").last(); await last.scrollIntoViewIfNeeded();
+  await expect(last).toHaveAttribute("src", /^data:image\/png;base64,/);
+  expect(await last.evaluate(async node => {
+    const image = node as HTMLImageElement; await image.decode();
+    const canvas = document.createElement("canvas"); canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
+    const ctx = canvas.getContext("2d")!; ctx.drawImage(image, 0, 0);
+    return { width: image.naturalWidth, height: image.naturalHeight, pixel: Array.from(ctx.getImageData(23, 31, 1, 1).data) };
+  })).toEqual({ width: 1400, height: 1400, pixel: generated.pixel });
+  await page.locator("#lock").click();
+});
+
+test("Gemini image drafts transfer through the actual toolbar popup with independent unlock and no implicit save", async () => {
+  const source = await geminiSite(); await geminiImages(source);
+  const controller = await vaultPage(source); await create(controller); const before = await stored();
+  await openPopup(source, controller);
+  await popupAction(controller, { fill: { "#passphrase": password }, submit: "#auth-form" });
+  await expect.poll(async () => (await popupState(controller))?.locked).toBe("UNLOCKED");
+  await popupAction(controller, { click: "#capture" });
+  const imageCount = () => controller.evaluate(() => chrome.extension.getViews({ type: "popup" })[0]?.document.querySelectorAll("#preview-content img").length ?? 0);
+  await expect.poll(imageCount).toBe(3);
+  const opened = context.waitForEvent("page"); await popupAction(controller, { click: "#expand" });
+  const page = await opened; await expect(page.locator("#auth-submit")).toBeEnabled();
+  await expect(page.locator("#preview-content img")).toHaveCount(0);
+  await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await expect(page.locator("#preview-content img")).toHaveCount(3); expect(await stored()).toEqual(before);
+  await Promise.all([page.waitForEvent("close", { timeout: 20_000 }), page.getByRole("button", { name: "Return to toolbar popup", exact: true }).click()]);
+  await expect.poll(async () => (await popupState(controller))?.ready).toBe(true);
+  expect(await imageCount()).toBe(0);
+  await popupAction(controller, { fill: { "#passphrase": password }, submit: "#auth-form" });
+  await expect.poll(imageCount).toBe(3); expect(await stored()).toEqual(before);
+  await popupAction(controller, { click: "#lock" }); await expect.poll(imageCount).toBe(0);
+});
+
+for (const action of ["lock", "expire", "cancel"] as const) test(`Gemini image encoding cannot revive a preview after ${action}`, async () => {
+  const source = await geminiSite(); await geminiImages(source);
+  const page = await vaultPage(source); await page.clock.install(); await create(page); const before = await stored();
+  const tabId = await worker.evaluate(async url => (await chrome.tabs.query({})).find(tab => tab.url === url)!.id!, source.url());
+  await worker.evaluate(async tabId => { await chrome.scripting.executeScript({ target: { tabId }, func: () => {
+    const original = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function(callback, type) {
+      const canvas = this;
+      (globalThis as any).releaseSyntheticImage = () => { HTMLCanvasElement.prototype.toBlob = original; original.call(canvas, callback, type); };
+    };
+  } }); }, tabId);
+  await page.locator("#capture").click();
+  await expect.poll(() => worker.evaluate(async tabId => (await chrome.scripting.executeScript({ target: { tabId }, func: () => typeof (globalThis as any).releaseSyntheticImage }))[0]!.result, tabId)).toBe("function");
+  if (action === "lock") await page.locator("#lock").click();
+  if (action === "expire") await page.clock.fastForward(30 * 60_000 + 1);
+  if (action === "cancel") await page.locator("#cancel-capture").click();
+  await worker.evaluate(async tabId => { await chrome.scripting.executeScript({ target: { tabId }, func: () => (globalThis as any).releaseSyntheticImage() }); }, tabId);
+  await expect(page.locator("#capture-progress")).toBeHidden();
+  await expect(page.locator("#preview-content img")).toHaveCount(0);
+  expect(await stored()).toEqual(before);
+  if (action !== "cancel") await expect(page.locator("#lock-state")).toHaveText("LOCKED");
+});
 
 test("Gemini preserves authors, repeated messages and rendered formatting without copying controls", async () => {
   const source = await geminiSite();
@@ -650,7 +869,7 @@ test("legacy companion metadata is untouched and never presented as browser pass
   await expect(page.locator("#check-companion")).toHaveCount(0);
   expect((await stored()).hushTouchId).toEqual({ legacy: "do not reuse" });
   const manifest = await worker.evaluate(() => chrome.runtime.getManifest());
-  expect(manifest.optional_permissions).toBeUndefined(); expect(manifest.permissions).toEqual(["storage", "scripting"]);
+  expect(manifest.optional_permissions).toBeUndefined(); expect(manifest.permissions).toEqual(["storage", "scripting", "unlimitedStorage"]);
 });
 
 test("browser WebAuthn and PRF unlock the actual Hush origin with a CDP virtual authenticator, not real Touch ID", async () => {
@@ -708,6 +927,77 @@ test.beforeEach(async () => {
 test.afterAll(async () => {
   await context?.close();
   if (profile) await rm(profile, { recursive: true, force: true });
+});
+
+test("encrypted vaults above the browser message ceiling read, rename, reopen and restore through bounded transfers", async () => {
+  test.setTimeout(300_000);
+  const created = await createEncryptedVault(password);
+  let large = created.vault;
+  const image = syntheticImage(1400, 1400, { noise: true });
+  for (let index = 0; index < 9; index++) large = await addConversation(large, created.key, `Large synthetic ${index}`, {
+    version: 3, sourceUrl: "https://gemini.google.com/app", messages: [{ role: "user", content: "Synthetic large-vault image", format: "plain", attachments: [image] }],
+  });
+  const bytes = Buffer.byteLength(JSON.stringify(large));
+  expect(bytes).toBeGreaterThan(112 * 1024 * 1024); expect(bytes).toBeLessThan(128 * 1024 * 1024);
+  // Seed in bounded CDP calls; production reads and mutations below use Hush's ports.
+  await worker.evaluate(base => { (globalThis as any).largeSyntheticVault = base; }, { ...large, records: [] });
+  for (const record of large.records) await worker.evaluate(record => { (globalThis as any).largeSyntheticVault.records.push(record); }, record);
+  await worker.evaluate(async () => {
+    await chrome.storage.local.set({ quietVault: (globalThis as any).largeSyntheticVault }); delete (globalThis as any).largeSyntheticVault;
+  });
+  const state = () => worker.evaluate(async () => {
+    const value = (await chrome.storage.local.get("quietVault")).quietVault as { records: any[] };
+    return Promise.all(value.records.map(async (record: any) => ({ meta: record.meta, iv: record.sealed.iv,
+      hash: Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(record.sealed.ciphertext)))).join(",") })));
+  });
+  const before = await state();
+  let page = await vaultPage(undefined, 60_000); await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await expect(page.locator(".record")).toHaveCount(9);
+  await page.locator(".record").first().click(); await expect(page.locator("#read-content img")).toHaveCount(1);
+  await page.getByRole("button", { name: "Rename", exact: true }).click(); await page.locator("#rename-title").fill("Large renamed snapshot");
+  await page.getByRole("button", { name: "Save title", exact: true }).click();
+  await expect(page.locator("#notice")).toContainText("Transcript renamed", { timeout: 60_000 });
+  const after = await state(); expect(after.slice(1)).toEqual(before.slice(1));
+  expect(after[0]!.meta.id).toBe(before[0]!.meta.id); expect(after[0]!.hash).not.toBe(before[0]!.hash);
+  await page.close(); page = await vaultPage(undefined, 60_000);
+  await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await page.locator(".record").first().click(); await expect(page.locator("#reader-title")).toHaveText("Large renamed snapshot");
+  const downloadEvent = page.waitForEvent("download"); await page.locator("#export").click();
+  const backupPath = (await (await downloadEvent).path())!;
+  await page.locator("#restore").click(); await page.locator("#backup-file").setInputFiles(backupPath);
+  await page.locator("#backup-password").fill(password); await page.locator("#replace-confirm").check();
+  await page.getByRole("button", { name: "Verify & restore" }).click();
+  await expect(page.locator("#notice")).toContainText("Backup verified and restored", { timeout: 60_000 });
+  expect(await state()).toEqual(after);
+});
+
+for (const provider of ["ChatGPT", "Claude", "Gemini"] as const) test(`${provider} capture progress explains only that provider's collection behavior`, async () => {
+  const source = provider === "Gemini" ? await geminiSite() : await site(provider === "Claude" ? "claude.ai" : "chatgpt.com");
+  const page = await vaultPage(source); await create(page);
+  const before = await stored();
+  await expect(page.locator("#capture-guidance")).not.toContainText("ChatGPT");
+  await page.evaluate(() => {
+    const progress = document.querySelector<HTMLElement>("#capture-progress")!;
+    const samples: string[] = [];
+    const observer = new MutationObserver(() => {
+      if (!progress.hidden) samples.push(document.querySelector("#capture-guidance")!.textContent!);
+    });
+    observer.observe(progress, { attributes: true, childList: true, characterData: true, subtree: true });
+    (window as any).captureGuidanceProbe = { samples, observer };
+  });
+  await page.locator("#capture").click();
+  await expect(page.locator("#save-panel")).toBeVisible();
+  const samples: string[] = await page.evaluate(() => {
+    const probe = (window as any).captureGuidanceProbe;
+    probe.observer.disconnect(); return probe.samples;
+  });
+  expect(samples.length).toBeGreaterThan(0);
+  const collection = provider === "ChatGPT"
+    ? "Hush will scroll through ChatGPT, then return to your position. "
+    : `Hush will capture only the messages already loaded in ${provider}. It won’t scroll or load earlier history. `;
+  for (const sample of samples) expect(sample).toBe(`${collection}Please don’t scroll or type in the chat during capture. Nothing is saved yet.`);
+  await expect(page.locator("#capture-progress")).toBeHidden();
+  expect(await stored()).toEqual(before);
 });
 
 test("capture started at the end collects and verifies virtualized ChatGPT history without dropping repeated messages", async () => {
@@ -2052,7 +2342,8 @@ test("capture diagnostics cross real ports without text, storage, network, or an
   await expect(page.locator("#save-panel")).toBeHidden();
   const text = (await page.locator("#capture-diagnostic-report").textContent())!;
   const report = JSON.parse(text);
-  expect(report).toMatchObject({ hushVersion: "0.5.2", phase: "starting", reason: "retry-limit" });
+  const version = JSON.parse(await readFile(resolve("package.json"), "utf8")).version;
+  expect(report).toMatchObject({ hushVersion: version, phase: "starting", reason: "retry-limit" });
   expect(text).not.toMatch(/PRIVATE|Words stay|synthetic-dil|chatgpt\.com|conversation-id|private-name/);
   expect(text.length).toBeLessThan(128 * 1024);
   await page.locator("#copy-capture-diagnostic").click();

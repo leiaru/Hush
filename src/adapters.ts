@@ -5,6 +5,9 @@ import type { Message, Snapshot } from "./schema";
 import { formattedMessage, unclaimedTextNodes } from "./formatting";
 import { CaptureLayoutError } from "./capture-error";
 import { geminiMode, geminiStreaming, geminiEntries } from "./gemini";
+import { copyImage } from "./capture-image";
+import { imageByteLength, MAX_IMAGES, MAX_IMAGE_TOTAL_BYTES, MAX_IMAGE_TOTAL_PIXELS } from "./image";
+import type { ImageAttachment } from "./image";
 
 const GPT_ROLE_MESSAGES = '[data-message-author-role="user"], [data-message-author-role="assistant"]';
 const GPT_TURNS = 'article[data-testid^="conversation-turn-"], [data-turn="user"], [data-turn="assistant"]';
@@ -152,7 +155,54 @@ function chatgptContent(node: Element, role: Message["role"]): Element {
   return root;
 }
 
-export function captureFrame(document: Document, url: string, format = formattedMessage): { snapshot: Snapshot; entries: { node: Element; content: Element; message: Message }[] } {
+// Loaded-only Gemini capture binds text, attachment identity/order and pixels
+// across asynchronous encoding. A remount or content mutation is not recovery.
+export async function captureGemini(document: Document, url: string, signal: AbortSignal, guard: () => void): Promise<Snapshot> {
+  const mode = detectMode(document, url);
+  function check() {
+    guard();
+    if (signal.aborted) throw new Error("Capture cancelled. Nothing was saved.");
+    if (document.location.href !== url) throw new Error("The conversation changed during capture. No snapshot was saved.");
+    if (detectMode(document, url) !== mode) throw new Error("The chat mode changed during capture. No snapshot was saved.");
+    if (geminiStreaming(document, visible)) throw new Error("The response is still streaming. Wait for it to finish, then save again.");
+  }
+  check();
+  const initial = geminiEntries(document, visible);
+  const images = initial.flatMap(entry => entry.images);
+  if (images.length > MAX_IMAGES) throw new Error(`This snapshot exceeds the ${MAX_IMAGES}-image limit. Nothing was omitted.`);
+  if (images.reduce((sum, image) => sum + image.naturalWidth * image.naturalHeight, 0) > MAX_IMAGE_TOTAL_PIXELS) throw new Error(`This snapshot exceeds the ${MAX_IMAGE_TOTAL_PIXELS / (1024 * 1024)}-megapixel total image limit. Nothing was resized or omitted.`);
+  if (!images.length) return captureFrame(document, url).snapshot;
+  const copies = new Map<HTMLImageElement, ImageAttachment>();
+  const signature = JSON.stringify(initial.map(entry => entry.message));
+  let changed = false, total = 0;
+  const observer = new MutationObserver(() => { changed = true; });
+  for (const entry of initial) observer.observe(entry.node, { attributes: true, childList: true, characterData: true, subtree: true });
+  function stable() {
+    check();
+    if (changed || observer.takeRecords().length || initial.some(entry => !entry.node.isConnected)) throw new Error("A message or image changed during capture. No snapshot was saved.");
+    const current = geminiEntries(document, visible);
+    if (current.length !== initial.length || JSON.stringify(current.map(entry => entry.message)) !== signature ||
+      current.some((entry, i) => entry.node !== initial[i]!.node || entry.images.length !== initial[i]!.images.length || entry.images.some((image, j) => image !== initial[i]!.images[j]))) {
+      throw new Error("A message or image changed during capture. No snapshot was saved.");
+    }
+  }
+  try {
+    for (const image of images) {
+      const copy = await copyImage(image, signal, stable);
+      total += imageByteLength(copy);
+      if (total > MAX_IMAGE_TOTAL_BYTES) throw new Error(`This snapshot exceeds the ${MAX_IMAGE_TOTAL_BYTES / (1024 * 1024)} MiB total image-data limit. Nothing was compressed or omitted.`);
+      copies.set(image, copy);
+    }
+    for (const image of images) {
+      const fresh = await copyImage(image, signal, stable);
+      if (fresh.data !== copies.get(image)!.data) throw new Error("An image changed during capture. No snapshot was saved.");
+    }
+    stable();
+    return captureFrame(document, url, formattedMessage, copies).snapshot;
+  } finally { observer.disconnect(); copies.clear(); }
+}
+
+export function captureFrame(document: Document, url: string, format = formattedMessage, copies?: ReadonlyMap<HTMLImageElement, ImageAttachment>): { snapshot: Snapshot; entries: { node: Element; content: Element; message: Message }[] } {
   const provider = providerForUrl(url);
   if (!provider) throw new Error("This is not a supported ChatGPT, Claude or Gemini chat URL.");
   const streaming = provider === "gemini" ? geminiStreaming(document, visible) : Array.from(document.querySelectorAll('[data-is-streaming="true"], button[data-testid="stop-button"]'))
@@ -162,7 +212,14 @@ export function captureFrame(document: Document, url: string, format = formatted
       /^(stop (generating|response|responding)|stop streaming)$/i.test(controlLabel(button)),
     );
   if (streaming) throw new Error("The response is still streaming. Wait for it to finish, then save again.");
-  const entries: { node: Element; content: Element; message: Message }[] = provider === "gemini" ? geminiEntries(document, visible, format) : [];
+  const gemini = provider === "gemini" ? geminiEntries(document, visible, format) : [];
+  const hasImages = gemini.some(entry => entry.images.length > 0);
+  if (hasImages) for (const entry of gemini) entry.message.attachments = entry.images.map(image => {
+    const copy = copies?.get(image);
+    if (!copy) throw new Error("Attached images must be copied before preview. No snapshot was saved; Hush will not omit them.");
+    return copy;
+  });
+  const entries: { node: Element; content: Element; message: Message }[] = gemini;
   const messages: Message[] = entries.map(entry => entry.message);
   for (const node of provider === "gemini" ? [] : messageNodes(document, provider)) {
     const role = provider === "chatgpt" ? chatgptSpeaker(node) : /^user-message/.test(node.getAttribute("data-testid") || "") ? "user" : "assistant";
@@ -175,7 +232,7 @@ export function captureFrame(document: Document, url: string, format = formatted
   if (!messages.length) throw new CaptureLayoutError("Hush could not identify readable messages in this page layout. No snapshot was saved. The chat may be empty, or its message markup is not supported yet.", [], 8000);
   const source = new URL(url);
   source.search = ""; source.hash = ""; // Tracking/search parameters are unnecessary.
-  const body = validateConversation({ version: 2, sourceUrl: source.href, messages });
+  const body = validateConversation({ version: hasImages ? 3 : 2, sourceUrl: source.href, messages });
   const pageTitle = document.title.replace(/\s*[-|–]\s*(ChatGPT|Claude|(?:Google )?Gemini)\s*$/i, "").trim();
   const suggestedTitle = (!pageTitle || /^(chatgpt|claude|(?:google )?gemini|temporary chat|incognito chat)$/i.test(pageTitle)
     ? `${providerName(provider)} · ${new Date().toLocaleDateString()}` : pageTitle).slice(0, MAX_TITLE);

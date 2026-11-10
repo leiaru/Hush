@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createVault } from "../src/crypto";
 import { openViewState, sealViewState, validateHandoff } from "../src/handoff";
 import type { ViewState } from "../src/handoff";
+import { MAX_SNAPSHOT_BYTES } from "../src/schema";
 
 const password = "otter fern moonstone paper lantern";
 const state = (): ViewState => ({
@@ -35,6 +36,6 @@ test("handoffs reject oversized or unsupported state and envelopes", async () =>
   await assert.rejects(sealViewState(key, vault.kdf.salt, token, { ...state(), search: "x".repeat(2001) }), /search query/);
   await assert.rejects(sealViewState(key, vault.kdf.salt, token, { ...state(), pending: { ...state().pending!, mode: "invalid" as "temporary" } }));
   const envelope = await sealViewState(key, vault.kdf.salt, token, state());
-  assert.throws(() => validateHandoff({ ...envelope, ciphertext: "A".repeat(2_000_000) }, token, vault.kdf.salt));
+  assert.throws(() => validateHandoff({ ...envelope, ciphertext: "A".repeat(Math.ceil((MAX_SNAPSHOT_BYTES + 16_384 + 16) / 3) * 4 + 4) }, token, vault.kdf.salt));
   assert.throws(() => validateHandoff({ ...envelope, iv: "bad" }, token, vault.kdf.salt));
 });

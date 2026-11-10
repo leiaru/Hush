@@ -44,7 +44,8 @@ export function geminiStreaming(document: Document, visible: Visible): boolean {
     .some(node => !node.closest(`${EXCLUDED}, ${SPEAKERS}`) && visible(node)) ||
     histories(document, visible).some(root => Array.from(root.querySelectorAll('model-response [aria-busy="true"]')).some(node => visible(node, true)));
 }
-export function geminiEntries(document: Document, visible: Visible, format = formattedMessage): { node: Element; content: Element; message: Message }[] {
+export interface GeminiEntry { node: Element; content: Element; message: Message; images: HTMLImageElement[] }
+export function geminiEntries(document: Document, visible: Visible, format = formattedMessage): GeminiEntry[] {
   const roots = histories(document, visible);
   if (roots.length !== 1) throw new CaptureLayoutError("Hush could not identify one supported Gemini chat history. No snapshot was saved.");
   const root = roots[0]!;
@@ -76,17 +77,49 @@ export function geminiEntries(document: Document, visible: Visible, format = for
     const container = node.closest(".conversation-container");
     if (container?.parentElement !== root || node.parentElement?.closest(SPEAKERS) || node.querySelector(SPEAKERS)) fail(node, new Set(), true);
     const role = node.matches("user-query") ? "user" : "assistant";
+    const images: HTMLImageElement[] = [];
+    const regions: Element[] = [];
+    if (role === "user") {
+      const users = Array.from(node.querySelectorAll("user-query-content")).filter(element => visible(element, true));
+      if (users.length !== 1) fail(node, new Set(), true);
+      const user = users[0]!;
+      regions.push(...Array.from(user.querySelectorAll(".file-preview-container")).filter(element => !element.closest("user-query-file-preview") && visible(element, true)));
+      const cards = Array.from(user.querySelectorAll("user-query-file-preview")).filter(element => visible(element, true));
+      for (const card of cards) {
+        if (!regions.some(region => region.contains(card)) || card.querySelector("user-query-file-preview")) fail(card, new Set(), true);
+        const matches = Array.from(card.querySelectorAll<HTMLImageElement>(".file-preview-container > button.preview-image-button > img.preview-image")).filter(image => visible(image, true));
+        if (matches.length !== 1) throw new Error("A Gemini attachment is not a supported image preview. No snapshot was saved; Hush will not omit the attachment.");
+        images.push(matches[0]!);
+        fail(card, new Set(matches));
+      }
+      for (const region of regions) {
+        if (!cards.some(card => region.contains(card)) && Array.from(region.children).some(child => visible(child, true))) fail(region, new Set(), true);
+        fail(region, new Set(cards));
+        for (const child of region.querySelectorAll("*")) {
+          if (cards.some(card => card.contains(child)) || child.closest("button, [role=button]") || !visible(child, true)) continue;
+          if (!child.matches("div, span, user-query-file-carousel")) fail(child, new Set(), true);
+        }
+      }
+      // Every loaded image in the user boundary must belong to an explicit card.
+      // UI omission rules (notably buttons) cannot make attachments disappear.
+      for (const media of user.querySelectorAll("img, video, audio, canvas, object, embed, iframe")) {
+        if (visible(media, true) && !images.includes(media as HTMLImageElement)) fail(media, new Set(), true);
+      }
+    }
     const candidates = Array.from(node.querySelectorAll(role === "user" ? "user-query-content .query-text" : "model-response-content")).filter(element => visible(element, true));
-    if (candidates.length !== 1) fail(node, new Set(), true);
-    const content = candidates[0]!;
-    fail(node, new Set([content]));
+    if (candidates.length !== 1 && !(role === "user" && candidates.length === 0 && images.length)) fail(node, new Set(), true);
+    const content = candidates[0] ?? node;
+    fail(node, new Set([...candidates, ...regions]));
     if (role === "assistant") {
       const blocks = Array.from(content.querySelectorAll("message-content .markdown")).filter(element => visible(element, true));
       if (!blocks.length) fail(content, new Set(), true);
       fail(content, new Set(blocks));
+      if (Array.from(content.querySelectorAll("img, video, audio, canvas, object, embed, iframe")).some(media => visible(media, true))) {
+        throw new Error("This Gemini reply contains unsupported media. No snapshot was saved; Hush will not omit it.");
+      }
     }
-    const message = format(content, role, options);
-    if (!message.content.trim()) throw new CaptureLayoutError("A loaded Gemini message has no supported text. No snapshot was saved; Hush will not omit that message.");
-    return { node, content, message };
+    const message: Message = candidates.length ? format(content, role, options) : { role, content: "", format: "plain" };
+    if (!message.content.trim() && !images.length) throw new CaptureLayoutError("A loaded Gemini message has no supported text. No snapshot was saved; Hush will not omit that message.");
+    return { node, content, message, images };
   });
 }

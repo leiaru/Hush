@@ -1,5 +1,6 @@
 import { STORAGE_KEY } from "./schema";
 import { createVaultStore } from "./store";
+import { installVaultTransfer } from "./vault-transfer";
 import { providerForUrl } from "./sites";
 import { createChatConnection } from "./connection";
 import { installCaptureBridge } from "./capture-bridge";
@@ -26,11 +27,12 @@ const preferences = createPreferenceStore({
   vault: () => store.read(),
 });
 function trustedPage(sender: chrome.runtime.MessageSender): boolean {
-  if (sender.id !== chrome.runtime.id || !sender.url) return false;
-  const url = new URL(sender.url);
-  return url.origin === new URL(chrome.runtime.getURL("/")).origin && url.pathname === "/vault.html";
+  if (sender.id !== chrome.runtime.id || !sender.url || (sender.frameId !== undefined && sender.frameId !== 0)) return false;
+  const url = new URL(sender.url), own = new URL(chrome.runtime.getURL("/"));
+  return url.protocol === own.protocol && url.host === own.host && url.pathname === "/vault.html";
 }
 installCaptureBridge(trustedPage, tabId => connection.request(tabId, "PING_HUSH"));
+installVaultTransfer(trustedPage, store);
 const popupTargets = new Map<number, string>();
 const popupUrl = (tabId: number): string => `vault.html?sourceTab=${tabId}`;
 async function updateAction(tabId: number): Promise<boolean> {
@@ -95,7 +97,7 @@ chrome.runtime.onMessage.addListener((input: unknown, sender, respond) => {
   if (!input || typeof input !== "object") return;
   const message = input as Record<string, unknown>;
   // Direct view-to-view handshake: the worker neither receives keys nor retains drafts.
-  if (["VIEW_READY", "VIEW_ACCEPTED", "VIEW_ABORT"].includes(String(message.type))) return;
+  if (["VIEW_READY", "VIEW_CHUNK", "VIEW_ACCEPTED", "VIEW_ABORT"].includes(String(message.type))) return;
   const isPage = trustedPage(sender);
   const isContent = sender.id === chrome.runtime.id && sender.tab?.id !== undefined && !!sender.url && !!providerForUrl(sender.url);
   if (!(isPage || (isContent && (message.type === "OPEN_VAULT" || message.type === "OPEN_ARCHIVE")))) return;
@@ -127,11 +129,7 @@ chrome.runtime.onMessage.addListener((input: unknown, sender, respond) => {
     if (message.type === "READ_SETTINGS") return await preferences.read();
     if (message.type === "SET_DURATION") return await preferences.duration(message.minutes);
     if (message.type === "SET_TOUCH_ID") return await preferences.enrollment(message.enrollment, message.expectedEnrollment, message.vaultId, message.vaultCheck);
-    if (message.type === "READ_VAULT") return await store.read();
-    if (message.type === "COMMIT_VAULT") {
-      if (message.expectedRevision !== null && typeof message.expectedRevision !== "string") throw new Error("Invalid revision.");
-      return await store.commit(message.vault, message.expectedRevision);
-    }
+    if (message.type === "READ_VAULT" || message.type === "COMMIT_VAULT") throw new Error("Reopen Hush to use its bounded vault transfer connection.");
     throw new Error("Unknown request.");
   })().then(value => respond({ ok: true, value }), error => respond({ ok: false, error: error instanceof Error ? error.message : "Local storage operation failed." }));
   return true;

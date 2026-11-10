@@ -53,7 +53,7 @@ test("manifest permissions and network policy match the URL gate", async () => {
   assert.equal(manifest.action.default_title, "Hush — save a chat locally");
   assert.deepEqual(manifest.host_permissions, SITE_MATCHES);
   assert.deepEqual(manifest.content_scripts[0].matches, SITE_MATCHES);
-  assert.deepEqual(manifest.permissions, ["storage", "scripting"]);
+  assert.deepEqual(manifest.permissions, ["storage", "scripting", "unlimitedStorage"]);
   assert.equal(manifest.optional_permissions, undefined);
   assert.equal(manifest.web_accessible_resources, undefined);
   assert.equal(manifest.externally_connectable, undefined);
@@ -122,7 +122,7 @@ test("backup schema rejects unbounded KDF work, duplicate nonces, excess size, a
   assert.throws(() => validateVault(reuse), /repeated/);
   assert.throws(() => validateVault({ ...saved, plaintext: "oops" }));
   assert.throws(() => validateVault({ ...saved, records: [{ ...saved.records[0], body }] }));
-  assert.throws(() => validateVault({ ...saved, excessive: "x".repeat(MAX_VAULT_BYTES) }), /8 MiB/);
+  assert.throws(() => validateVault({ ...saved, excessive: "x".repeat(MAX_VAULT_BYTES) }), /128 MiB/);
   await assert.rejects(createVault("short"), /12 characters/);
 });
 

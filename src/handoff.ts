@@ -1,6 +1,7 @@
-import { base64ToBytes, bytesToBase64, MAX_CHAT_BYTES, requireValue, validateConversation } from "./schema";
+import { base64ToBytes, bytesToBase64, MAX_SNAPSHOT_BYTES, requireValue, validateConversation } from "./schema";
 import type { Snapshot } from "./schema";
 import { providerForUrl } from "./sites";
+import { verifyImages } from "./image";
 
 export interface ViewState {
   pending: Snapshot | null;
@@ -12,7 +13,8 @@ export interface ViewState {
   renameTitle: string | null;
 }
 export interface EncryptedViewState { token: string; salt: string; iv: string; ciphertext: string }
-const MAX_BYTES = MAX_CHAT_BYTES + 16_384;
+const MAX_BYTES = MAX_SNAPSHOT_BYTES + 16_384;
+export const MAX_HANDOFF_TRANSFER_BYTES = Math.ceil((MAX_BYTES + 16) / 3) * 4 + 4096;
 const encoder = new TextEncoder();
 const aad = (token: string, salt: string) => encoder.encode(JSON.stringify(["Hush: one-time view handoff v1", token, salt]));
 const validToken = (token: unknown): token is string => typeof token === "string" && /^[0-9a-f-]{36}$/.test(token);
@@ -51,7 +53,9 @@ export function validateHandoff(value: unknown, token: string, salt: string): En
 
 export async function sealViewState(key: CryptoKey, salt: string, token: string, state: ViewState): Promise<EncryptedViewState> {
   requireValue(validToken(token));
-  const bytes = encoder.encode(JSON.stringify(validateState(state)));
+  const checked = validateState(state);
+  if (checked.pending) await verifyImages(checked.pending);
+  const bytes = encoder.encode(JSON.stringify(checked));
   try {
     requireValue(bytes.length <= MAX_BYTES, "The unsaved view is too large to transfer. Save or cancel it before changing views.");
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -65,7 +69,9 @@ export async function openViewState(key: CryptoKey, salt: string, input: Encrypt
   let bytes: Uint8Array | undefined;
   try {
     bytes = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: base64ToBytes(envelope.iv), additionalData: aad(envelope.token, salt), tagLength: 128 }, key, base64ToBytes(envelope.ciphertext)));
-    return validateState(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+    const state = validateState(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+    if (state.pending) await verifyImages(state.pending);
+    return state;
   } catch { throw new Error("Could not restore the unsaved view. It was not added to your vault."); }
   finally { bytes?.fill(0); }
 }

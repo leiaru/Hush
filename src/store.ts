@@ -12,13 +12,15 @@ export function createVaultStore(storage: VaultStorage) {
       const value = await storage.read();
       return value == null ? null : validateVault(value);
     },
-    commit(input: unknown, expectedRevision: string | null): Promise<Vault> {
+    commit(input: unknown, expectedRevision: string | null, canCommit: () => boolean = () => true): Promise<Vault> {
       const operation = queue.then(async () => {
+        if (!canCommit()) throw new Error("Local vault operation cancelled.");
         const vault = validateVault(input);
         const current = await storage.read();
         const revision = current == null ? null : validateVault(current).revision;
         if (revision !== expectedRevision) throw new Error("The vault changed in another window. Reopen this panel and unlock again before saving.");
         if (vault.revision === revision) throw new Error("A vault update needs a fresh revision.");
+        if (!canCommit()) throw new Error("Local vault operation cancelled.");
         await storage.write(vault);
         return vault;
       });

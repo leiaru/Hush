@@ -3,7 +3,7 @@ import { MAX_VAULT_BYTES, validateConversation, validateVault } from "./schema";
 import type { Snapshot, Vault } from "./schema";
 import { providerForUrl, providerName } from "./sites";
 import type { ChatMode, Provider } from "./sites";
-import { renderConversation } from "./render";
+import { clearConversation, renderConversation } from "./render";
 import { changeView, configureView, receiveViewState } from "./view";
 import { openViewState, sealViewState } from "./handoff";
 import type { EncryptedViewState, ViewState } from "./handoff";
@@ -14,6 +14,8 @@ import { defaultSettings, validateSettings, validatePasskeyEnrollment, SETTINGS_
 import type { Settings, PasskeyEnrollment } from "./settings";
 import { createPasskey, getPasskeySecret, passkeyLabel } from "./passkey";
 import { createOpeningAuthentication } from "./opening-auth";
+import { verifyImages } from "./image";
+import { requestVault } from "./vault-transfer";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 let vault: Vault | null = null;
@@ -36,6 +38,7 @@ let enrollingId: string | null = null;
 let authentication: "passphrase" | "touchId" | null = null;
 let ownCommit: string | null = null;
 let activeCapture: ReturnType<typeof startCapture> | null = null;
+const vaultTransfers = new Set<() => void>();
 let lastCaptureDiagnostic: string | null = null;
 let activeMove: AbortController | null = null;
 let incomingView: EncryptedViewState | null = null;
@@ -45,6 +48,14 @@ const openingAuthentication = createOpeningAuthentication(() => void run(unlockP
 configureView(() => void run(moveView));
 
 async function rpc<T>(message: object): Promise<T> {
+  const request = message as Parameters<typeof requestVault>[0];
+  if (request.type === "READ_VAULT" || request.type === "COMMIT_VAULT") {
+    const generation = epoch;
+    const transfer = requestVault(request, () => still(generation));
+    vaultTransfers.add(transfer.cancel);
+    try { return await transfer.result as T; }
+    finally { vaultTransfers.delete(transfer.cancel); }
+  }
   const result = await chrome.runtime.sendMessage(message);
   if (!result?.ok) throw new Error(result?.error || "The extension could not access local storage.");
   return result.value as T;
@@ -77,14 +88,14 @@ function closeReader(): void {
   $("reader").hidden = true;
   $("reader-title").textContent = "";
   $("reader-meta").textContent = "";
-  $("read-content").replaceChildren();
+  clearConversation($("read-content"));
 }
 function cancelSave(): void {
   pending = null;
   $("save-panel").hidden = true;
   $<HTMLFormElement>("save-form").reset();
   $("snapshot-info").textContent = "";
-  $("preview-content").replaceChildren();
+  clearConversation($("preview-content"));
 }
 function clearCaptureDiagnostic(): void {
   lastCaptureDiagnostic = null;
@@ -100,6 +111,8 @@ function lock(): void {
   activeCapture?.cancel(); activeCapture = null;
   $("capture-progress").hidden = true;
   epoch++;
+  for (const cancel of vaultTransfers) cancel();
+  vaultTransfers.clear();
   key = null; authentication = null; busy = false;
   activePasskey?.abort(); activePasskey = null; setupRequested = false;
   session.clear(); clearTimeout(sessionTimer);
@@ -164,7 +177,7 @@ async function showRecord(id: string, generation: number): Promise<void> {
   closeReader(); selectedId = record.meta.id;
   $("reader-title").textContent = record.meta.title;
   $("reader-meta").textContent = `${providerName(record.meta.provider)} · saved ${new Date(record.meta.savedAt).toLocaleString()} · ${body.messages.length} messages${body.version === 1 ? " · legacy text snapshot" : ""}`;
-  renderConversation($("read-content"), body, record.meta.provider);
+  renderConversation($("read-content"), body, record.meta.provider, () => still(generation));
   $("reader").hidden = false;
   $("reader").scrollIntoView({ block: "nearest" });
 }
@@ -180,7 +193,7 @@ async function moveView(generation: number): Promise<void> {
       renameTitle: $("rename-form").hidden ? null : $<HTMLInputElement>("rename-title").value,
     }) : null;
     if (!still(generation)) return;
-    await changeView(params.get("view") === "full", sourceTab, token, envelope, controller.signal);
+    await changeView(params.get("view") === "full", sourceTab, token, envelope, controller.signal, () => still(generation));
   } finally { if (activeMove === controller) activeMove = null; }
 }
 async function restoreView(state: ViewState, generation: number): Promise<void> {
@@ -192,7 +205,7 @@ async function restoreView(state: ViewState, generation: number): Promise<void> 
     $("rename-form").hidden = false; $("rename-record").setAttribute("aria-expanded", "true");
   }
   if (state.pending) {
-    showSnapshot(state.pending, state.coverage);
+    showSnapshot(state.pending, state.coverage, generation);
     $<HTMLInputElement>("chat-title").value = state.title;
     $<HTMLInputElement>("manual-confirm").checked = state.manualConfirmed;
   }
@@ -424,11 +437,15 @@ $("capture").addEventListener("click", () => void run(async generation => {
   cancelSave(); // A failed recapture must never leave an older snapshot savable.
   let snapshot: Snapshot;
   let coverage: "scanned" | "loaded";
-  $("capture-progress").hidden = false;
+  const guidance = sourceProvider === "chatgpt"
+    ? "Hush will scroll through ChatGPT, then return to your position. "
+    : sourceProvider ? `Hush will capture only the messages already loaded in ${providerName(sourceProvider)}. It won’t scroll or load earlier history. ` : "";
+  $("capture-guidance").textContent = `${guidance}Please don’t scroll or type in the chat during capture. Nothing is saved yet.`;
   $("capture-status").textContent = "Preparing capture…";
+  $("capture-progress").hidden = false;
   const job = startCapture(sourceTab, ({ phase, count }) => {
     if (still(generation) && activeCapture === job) $("capture-status").textContent = `${phase === "earlier" ? "Collecting earlier messages" : phase === "verifying" ? "Checking from beginning to end" : "Preparing capture"} · ${count} messages`;
-  });
+  }, () => still(generation));
   activeCapture = job;
   try { ({ snapshot, coverage } = await job.result); }
   catch (error) {
@@ -445,9 +462,11 @@ $("capture").addEventListener("click", () => void run(async generation => {
     if (activeCapture === job) { activeCapture = null; $("capture-progress").hidden = true; }
   }
   if (!still(generation)) return;
-  showSnapshot(snapshot, coverage);
+  await verifyImages(validateConversation({ version: snapshot.version, sourceUrl: snapshot.sourceUrl, messages: snapshot.messages }));
+  if (!still(generation)) return;
+  showSnapshot(snapshot, coverage, generation);
 }));
-function showSnapshot(snapshot: Snapshot, coverage: "scanned" | "loaded"): void {
+function showSnapshot(snapshot: Snapshot, coverage: "scanned" | "loaded", generation: number): void {
   const body = validateConversation({ version: snapshot.version, sourceUrl: snapshot.sourceUrl, messages: snapshot.messages });
   pending = { ...snapshot, ...body }; pendingCoverage = coverage;
   $<HTMLInputElement>("chat-title").value = snapshot.suggestedTitle;
@@ -455,7 +474,7 @@ function showSnapshot(snapshot: Snapshot, coverage: "scanned" | "loaded"): void 
   $("snapshot-info").textContent = coverage === "scanned"
     ? `${body.messages.length} messages collected in a top-to-bottom pass through ${providerName(provider)}. Check the beginning, end and authors before saving. History the site cannot display is not recoverable.`
     : `${body.messages.length} loaded messages from ${providerName(provider)}. Check the authors and preview before saving.`;
-  renderConversation($("preview-content"), body, provider);
+  renderConversation($("preview-content"), body, provider, () => still(generation));
   const manual = snapshot.mode !== "temporary";
   $("manual-row").hidden = !manual;
   $<HTMLInputElement>("manual-confirm").required = manual;
@@ -541,7 +560,7 @@ $("restore-form").addEventListener("submit", event => {
   $<HTMLInputElement>("backup-password").value = "";
   void run(async generation => {
     if (!file || !confirmed) throw new Error("Choose a backup and confirm replacement first.");
-    if (file.size > MAX_VAULT_BYTES) throw new Error("This backup exceeds the 8 MiB vault limit.");
+    if (file.size > MAX_VAULT_BYTES) throw new Error("This backup exceeds the 128 MiB vault limit.");
     const imported = validateVault(JSON.parse(await file.text()));
     const importedKey = await verifyBackup(imported, passphrase);
     if (!still(generation)) return;
@@ -623,10 +642,11 @@ async function initialize(): Promise<void> {
     else await inspectSource();
     const handoff = params.get("handoff");
     if (handoff) {
+      const generation = epoch;
       try {
         const hasState = await receiveViewState(handoff, vault?.kdf.salt ?? null,
           value => { incomingView = value; },
-          () => { lock(); notice("View change cancelled. No preview was saved."); });
+          () => { lock(); notice("View change cancelled. No preview was saved."); }, () => still(generation));
         if (hasState) notice("Unlock to restore your unsaved preview and title. Nothing has been saved to the vault.");
       } catch (error) { openingAuthentication.cancel(); incomingView = null; notice(error instanceof Error ? error.message : "Could not receive the unsaved view.", true); }
     }

@@ -1,4 +1,4 @@
-import { captureFrame, detectMode } from "./adapters";
+import { captureFrame, captureGemini, detectMode } from "./adapters";
 import { CaptureLayoutError } from "./capture-error";
 import { describeLayout, diagnosticCount } from "./capture-diagnostic";
 import type { CaptureDiagnostic } from "./capture-diagnostic";
@@ -216,6 +216,7 @@ export async function collectConversation(document: Document, signal: AbortSigna
   try {
     check();
     // Claude and Gemini stay loaded-only; ChatGPT traversal/recovery is not assumed portable.
+    if (providerForUrl(url) === "gemini") return { snapshot: await captureGemini(document, url, signal, check), coverage: "loaded" };
     if (providerForUrl(url) !== "chatgpt") return { snapshot: read().snapshot, coverage: "loaded" };
     const initial = await settle();
     scroller = scrollContainer(document, initial.roots.map(entry => entry.node));

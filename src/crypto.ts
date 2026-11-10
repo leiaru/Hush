@@ -1,6 +1,7 @@
 import { FORMAT, ITERATIONS, base64ToBytes, bytesToBase64, cleanTitle, requireValue, validateConversation, validateVault } from "./schema";
 import type { Conversation, Kdf, Metadata, RecordEntry, Sealed, Vault } from "./schema";
 import { providerForUrl } from "./sites";
+import { verifyImages } from "./image";
 import { validateEnrollment, validatePasskeyBinding, validatePasskeyEnrollment, uuid } from "./settings";
 import type { TouchIdEnrollment, PasskeyBinding, PasskeyEnrollment } from "./settings";
 
@@ -55,6 +56,7 @@ export async function unlockVault(input: Vault, passphrase: string): Promise<Cry
 }
 export async function addConversation(vault: Vault, key: CryptoKey, title: string, input: Conversation): Promise<Vault> {
   const body = validateConversation(input);
+  await verifyImages(body);
   const provider = providerForUrl(body.sourceUrl)!;
   const meta: Metadata = { id: crypto.randomUUID(), title: cleanTitle(title), provider, savedAt: new Date().toISOString(), messageCount: body.messages.length };
   const sealed = await encrypt(key, JSON.stringify(body), recordAad(meta, vault.kdf));
@@ -63,6 +65,7 @@ export async function addConversation(vault: Vault, key: CryptoKey, title: strin
 export async function openConversation(vault: Vault, key: CryptoKey, record: RecordEntry): Promise<Conversation> {
   const body = validateConversation(JSON.parse(await decrypt(key, record.sealed, recordAad(record.meta, vault.kdf))));
   requireValue(providerForUrl(body.sourceUrl) === record.meta.provider && body.messages.length === record.meta.messageCount, AUTH_ERROR);
+  await verifyImages(body);
   return body;
 }
 export async function renameConversation(input: Vault, key: CryptoKey, id: string, title: string): Promise<Vault> {

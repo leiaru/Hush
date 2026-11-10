@@ -1,6 +1,8 @@
 import { captureConversation, detectMode } from "./adapters";
 import { providerForUrl } from "./sites";
 import { collectConversation } from "./collect";
+import { MAX_CAPTURE_TRANSFER_BYTES } from "./schema";
+import { sendJson } from "./transfer";
 import { CaptureLayoutError } from "./capture-error";
 
 // This state lives in Chrome's isolated world, not in the website's JavaScript.
@@ -156,13 +158,28 @@ function install(dismissed: string | null): ContentState {
       if (capture) { port.postMessage({ type: "ERROR", error: "Another capture is already reading this chat. Cancel it or wait for it to finish." }); port.disconnect(); return; }
       const job = { controller: new AbortController(), port }; capture = job;
       let connected = true;
+      const sourceUrl = location.href, sourceMode = detectMode(document, sourceUrl);
       port.onDisconnect.addListener(() => { connected = false; job.controller.abort(); });
       void collectConversation(document, job.controller.signal, value => {
         if (connected) port.postMessage({ type: "PROGRESS", value });
-      }).then(value => {
-        if (connected && !invalidated && !job.controller.signal.aborted) port.postMessage({ type: "DONE", value });
-      }, error => {
-        if (connected) port.postMessage({ type: "ERROR", error: error instanceof Error ? error.message : "Capture failed. Nothing was saved.", diagnostic: error instanceof CaptureLayoutError ? error.diagnostic ?? null : null });
+      }).then(async value => {
+        let interrupted = false;
+        const interrupt = (event: Event) => { if (event.isTrusted) interrupted = true; };
+        const events = ["wheel", "touchstart", "pointerdown", "keydown"];
+        for (const type of events) document.addEventListener(type, interrupt, { capture: true, passive: true });
+        try {
+          await sendJson(port, value, MAX_CAPTURE_TRANSFER_BYTES, () => {
+            if (interrupted) throw new Error("Capture stopped because the chat was used. Nothing was saved; try again without scrolling or typing during capture.");
+            if (location.href !== sourceUrl) throw new Error("The conversation changed during capture. No snapshot was saved.");
+            if (detectMode(document, location.href) !== sourceMode) throw new Error("The chat mode changed during capture. No snapshot was saved.");
+            return connected && !invalidated && !job.controller.signal.aborted;
+          }, job.controller.signal);
+        } finally { for (const type of events) document.removeEventListener(type, interrupt, true); }
+      }).catch(error => {
+        if (connected) {
+          try { port.postMessage({ type: "ERROR", error: error instanceof Error ? error.message : "Capture failed. Nothing was saved.", diagnostic: error instanceof CaptureLayoutError ? error.diagnostic ?? null : null }); }
+          catch { /* The receiver may have closed before its disconnect event. */ }
+        }
       }).finally(() => { if (capture === job) capture = null; port.disconnect(); });
     });
   };

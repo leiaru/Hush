@@ -1,11 +1,15 @@
 import { providerForUrl } from "./sites";
 import type { Provider } from "./sites";
+import { imageByteLength, MAX_IMAGES, MAX_IMAGE_TOTAL_BYTES, MAX_IMAGE_TOTAL_PIXELS, validateImage } from "./image";
+import type { ImageAttachment } from "./image";
 
 // Stable v1 wire identifier: preserve compatibility with backups made before the Hush rename.
 export const FORMAT = "quiet-vault";
 export const ITERATIONS = 600_000;
-export const MAX_VAULT_BYTES = 8 * 1024 * 1024;
-export const MAX_CHAT_BYTES = 1024 * 1024;
+export const MAX_VAULT_BYTES = 128 * 1024 * 1024;
+export const MAX_CHAT_BYTES = 1024 * 1024; // Text budget remains independent of image payloads.
+export const MAX_SNAPSHOT_BYTES = 88 * 1024 * 1024;
+export const MAX_CAPTURE_TRANSFER_BYTES = MAX_SNAPSHOT_BYTES + 16_384;
 export const MAX_MESSAGES = 2000;
 export const MAX_RECORDS = 1000;
 export const MAX_TITLE = 200;
@@ -13,10 +17,10 @@ export const MAX_TITLE = 200;
 export const STORAGE_KEY = "quietVault";
 
 export type MessageFormat = "plain" | "markdown";
-// Version 1 bodies have no format and are always rendered literally. Version 2
-// requires an explicit format per message; only the encrypted body changes.
-export interface Message { role: "user" | "assistant"; content: string; format?: MessageFormat }
-export interface Conversation { version: 1 | 2; sourceUrl: string; messages: Message[] }
+// V1 stays literal; V2 adds formatting; V3 adds encrypted image attachments.
+// Existing record ciphertext, metadata/AAD and the outer archive identity are unchanged.
+export interface Message { role: "user" | "assistant"; content: string; format?: MessageFormat; attachments?: ImageAttachment[] }
+export interface Conversation { version: 1 | 2 | 3; sourceUrl: string; messages: Message[] }
 export interface Snapshot extends Conversation { provider: Provider; mode: "temporary" | "regular" | "unknown"; suggestedTitle: string }
 export interface Sealed { iv: string; ciphertext: string }
 export interface Metadata { id: string; title: string; provider: Provider; savedAt: string; messageCount: number }
@@ -45,7 +49,10 @@ export function bytesToBase64(bytes: Uint8Array): string {
 }
 export function base64ToBytes(value: string): Uint8Array<ArrayBuffer> {
   requireValue(value.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(value));
-  return Uint8Array.from(atob(value), char => char.charCodeAt(0));
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return bytes;
 }
 function base64(value: unknown, minBytes: number, maxBytes: number): string {
   const result = string(value, Math.ceil(maxBytes / 3) * 4);
@@ -83,27 +90,43 @@ function metadata(value: unknown): Metadata {
 export function validateConversation(value: unknown): Conversation {
   const body = object(value);
   fields(body, ["version", "sourceUrl", "messages"]);
-  requireValue(body.version === 1 || body.version === 2, "This conversation uses an unsupported message format.");
+  requireValue(body.version === 1 || body.version === 2 || body.version === 3, "This conversation uses an unsupported message format.");
+  requireValue(new TextEncoder().encode(JSON.stringify(body)).length <= MAX_SNAPSHOT_BYTES, `This snapshot exceeds the ${MAX_SNAPSHOT_BYTES / (1024 * 1024)} MiB image-snapshot limit.`);
   const sourceUrl = string(body.sourceUrl, 4096);
   requireValue(providerForUrl(sourceUrl), "The snapshot is not from a supported chat site.");
   requireValue(Array.isArray(body.messages) && body.messages.length > 0 && body.messages.length <= MAX_MESSAGES, "No supported messages found, or the chat is too large.");
+  let imageCount = 0, imageBytes = 0, imagePixels = 0;
   const messages = body.messages.map(value => {
     const message = object(value);
-    fields(message, body.version === 1 ? ["role", "content"] : ["role", "content", "format"]);
+    fields(message, body.version === 1 ? ["role", "content"] : body.version === 2 ? ["role", "content", "format"] : ["role", "content", "format", "attachments"]);
     requireValue(message.role === "user" || message.role === "assistant");
-    const result: Message = { role: message.role, content: string(message.content, MAX_CHAT_BYTES) };
-    if (body.version === 2) {
+    requireValue(typeof message.content === "string" && message.content.length <= MAX_CHAT_BYTES && (body.version === 3 || message.content.length > 0));
+    const result: Message = { role: message.role, content: message.content };
+    if (body.version !== 1) {
       requireValue(message.format === "plain" || message.format === "markdown", "Unsupported message formatting.");
       result.format = message.format;
+    }
+    if (body.version === 3) {
+      requireValue(Array.isArray(message.attachments) && (imageCount += message.attachments.length) <= MAX_IMAGES, `This snapshot exceeds the ${MAX_IMAGES}-image limit. Nothing was omitted.`);
+      result.attachments = message.attachments.map(value => {
+        const image = validateImage(value);
+        imagePixels += image.width * image.height;
+        requireValue(imagePixels <= MAX_IMAGE_TOTAL_PIXELS, `This snapshot exceeds the ${MAX_IMAGE_TOTAL_PIXELS / (1024 * 1024)}-megapixel total image limit. Nothing was resized or omitted.`);
+        imageBytes += imageByteLength(image);
+        requireValue(imageBytes <= MAX_IMAGE_TOTAL_BYTES, `This snapshot exceeds the ${MAX_IMAGE_TOTAL_BYTES / (1024 * 1024)} MiB total image-data limit. Nothing was compressed or omitted.`);
+        return image;
+      });
+      requireValue(!!result.content.trim() || result.attachments.length > 0, "A message has no supported text or images.");
     }
     return result;
   });
   const result: Conversation = { version: body.version, sourceUrl, messages };
-  requireValue(new TextEncoder().encode(JSON.stringify(result)).length <= MAX_CHAT_BYTES, "This snapshot exceeds the 1 MiB text limit.");
+  const textOnly = body.version === 3 ? { version: 2, sourceUrl, messages: messages.map(({ attachments: _, ...message }) => message) } : result;
+  requireValue(new TextEncoder().encode(JSON.stringify(textOnly)).length <= MAX_CHAT_BYTES, "This snapshot exceeds the 1 MiB text limit.");
   return result;
 }
 export function validateVault(value: unknown): Vault {
-  requireValue(new TextEncoder().encode(JSON.stringify(value)).length <= MAX_VAULT_BYTES, "The vault exceeds the 8 MiB local storage limit. Export a backup and remove older snapshots.");
+  requireValue(new TextEncoder().encode(JSON.stringify(value)).length <= MAX_VAULT_BYTES, "The vault exceeds the 128 MiB local storage limit. Export a backup and remove older snapshots.");
   const input = object(value);
   fields(input, ["format", "version", "revision", "kdf", "check", "records"]);
   requireValue(input.format === FORMAT && input.version === 1);
@@ -114,7 +137,7 @@ export function validateVault(value: unknown): Vault {
   const records = input.records.map(value => {
     const record = object(value);
     fields(record, ["meta", "sealed"]);
-    return { meta: metadata(record.meta), sealed: sealed(record.sealed, MAX_CHAT_BYTES + 16) };
+    return { meta: metadata(record.meta), sealed: sealed(record.sealed, MAX_SNAPSHOT_BYTES + 16) };
   });
   const check = sealed(input.check, 256);
   requireValue(new Set(records.map(record => record.meta.id)).size === records.length);

@@ -107,6 +107,14 @@ form > .primary { margin-top: 12px; }
 .message-content { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .message.user .message-content { max-width: 88%; background: var(--bubble); border-radius: 20px 20px 5px 20px; padding: 12px 17px; }
 .message-plain { white-space: pre-wrap; }
+.message-image { margin: 12px 0; max-width: 100%; min-width: 0; }
+.image-viewport { max-width: 100%; max-height: 620px; overflow: auto; border-radius: 8px; }
+.message-image img { display: block; max-width: 100%; height: auto; }
+.message-image img:not([src]) { background: var(--surface-soft); }
+.image-error { color: var(--danger); font-size: 11px; }
+.message-image.actual-size img { max-width: none; }
+.message-image figcaption { color: var(--muted); font-size: 10px; margin-top: 6px; }
+.image-size { background: transparent; color: var(--accent); border: 1px solid var(--line); border-radius: 6px; font-size: 11px; padding: 4px 8px; margin-top: 6px; }
 .message-markdown > :first-child { margin-top: 0; }
 .message-markdown > :last-child { margin-bottom: 0; }
 .message-markdown p { margin: 0 0 1em; }

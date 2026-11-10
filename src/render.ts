@@ -14,6 +14,7 @@ import { safeLink } from "./links";
 import { providerName } from "./sites";
 import type { Provider } from "./sites";
 import type { Conversation, Message } from "./schema";
+import { validateConversation } from "./schema";
 
 for (const [name, language] of Object.entries({ javascript, typescript, python, json, bash, css, xml, sql, rust })) hljs.registerLanguage(name, language);
 const markdown = new MarkdownIt({
@@ -90,15 +91,79 @@ function formattedContent(message: Message): HTMLElement {
 
 // Shared by the pre-save preview and decrypted archive. No keys or storage are
 // involved here; callers clear the container on cancel, lock, and page close.
-export function renderConversation(container: HTMLElement, conversation: Conversation, provider: Provider): void {
+const imageCleanups = new WeakMap<HTMLElement, () => void>();
+export function clearConversation(container: HTMLElement): void {
+  imageCleanups.get(container)?.(); imageCleanups.delete(container);
+  container.replaceChildren();
+}
+
+export function renderConversation(container: HTMLElement, conversation: Conversation, provider: Provider, current: () => boolean = () => true): void {
+  const checked = validateConversation({ version: conversation.version, sourceUrl: conversation.sourceUrl, messages: conversation.messages });
   const fragment = document.createDocumentFragment();
-  for (const message of conversation.messages) {
+  const deferred = new Map<HTMLImageElement, { data: string; error: HTMLElement }>();
+  for (const message of checked.messages) {
     const section = document.createElement("section"); section.className = `message ${message.role}`;
     const author = document.createElement("div"); author.className = "message-author";
     const avatar = document.createElement("span"); avatar.className = `avatar ${message.role}`;
     avatar.setAttribute("aria-hidden", "true"); avatar.textContent = message.role === "user" ? "Y" : provider === "claude" ? "C" : "G";
     const name = document.createElement("h3"); name.textContent = message.role === "user" ? "You" : providerName(provider);
-    author.append(avatar, name); section.append(author, formattedContent(message)); fragment.append(section);
+    author.append(avatar, name); section.append(author);
+    for (const [index, attachment] of (message.attachments ?? []).entries()) {
+      const figure = document.createElement("figure"); figure.className = "message-image";
+      const image = document.createElement("img");
+      image.alt = `Attached image ${index + 1}`; image.width = attachment.width; image.height = attachment.height;
+      // Reserve the same layout while offscreen without assigning the PNG source.
+      image.style.aspectRatio = `${attachment.width} / ${attachment.height}`;
+      image.decoding = "async";
+      const error = document.createElement("p"); error.className = "image-error";
+      error.textContent = "Could not display this image."; error.hidden = true;
+      deferred.set(image, { data: attachment.data, error });
+      const caption = document.createElement("figcaption");
+      caption.textContent = `Image ${index + 1} · ${attachment.width} × ${attachment.height} · page-available still copy`;
+      const toggle = document.createElement("button"); toggle.type = "button"; toggle.className = "image-size";
+      toggle.textContent = "View actual size"; toggle.setAttribute("aria-pressed", "false");
+      toggle.addEventListener("click", () => {
+        if (!current()) return;
+        const full = figure.classList.toggle("actual-size");
+        toggle.textContent = full ? "Fit image" : "View actual size"; toggle.setAttribute("aria-pressed", String(full));
+      });
+      const viewport = document.createElement("div"); viewport.className = "image-viewport";
+      viewport.append(image); figure.append(viewport, caption, error, toggle); section.append(figure);
+    }
+    if (message.content) section.append(formattedContent(message));
+    fragment.append(section);
   }
+  clearConversation(container);
   container.replaceChildren(fragment);
+  if (!deferred.size) return;
+  let active = true;
+  const observer = new IntersectionObserver(entries => {
+    if (!active) return;
+    if (!current()) { dispose(); return; }
+    for (const entry of entries) {
+      const image = entry.target as HTMLImageElement, item = deferred.get(image);
+      if (!item) continue;
+      if (entry.isIntersecting && image.isConnected && container.contains(image)) {
+        // Only validated inline raster bytes can become a resource. The viewport
+        // observer also respects clipping by nested preview/reader scroll panes.
+        if (!image.hasAttribute("src")) image.src = `data:image/png;base64,${item.data}`;
+      } else {
+        image.removeAttribute("src"); item.error.hidden = true;
+      }
+    }
+  }, { root: null, rootMargin: "160px 0px" });
+  function dispose(): void {
+    if (!active) return;
+    active = false; observer.disconnect();
+    for (const image of deferred.keys()) {
+      image.onload = null; image.onerror = null; image.removeAttribute("src");
+    }
+    deferred.clear();
+  }
+  imageCleanups.set(container, dispose);
+  for (const [image, item] of deferred) {
+    image.onload = () => { if (active && current() && image.hasAttribute("src")) item.error.hidden = true; };
+    image.onerror = () => { if (active && current() && image.hasAttribute("src")) item.error.hidden = false; };
+    observer.observe(image);
+  }
 }
