@@ -12,7 +12,7 @@ export function configureView(navigate: () => void): void {
   const full = new URLSearchParams(location.search).get("view") === "full";
   document.body.classList.toggle("full", full);
   const button = document.getElementById("expand") as HTMLButtonElement;
-  button.textContent = full ? "↙" : "↗";
+  document.getElementById("view-arrow")!.setAttribute("d", full ? "M17 7 7 17M7 7v10h10" : "M7 17 17 7M7 7h10v10");
   button.title = full ? "Return to toolbar popup" : "Open the full vault";
   button.setAttribute("aria-label", button.title);
   button.addEventListener("click", navigate);

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Hush",
-  "version": "0.6.6",
+  "version": "0.6.7",
   "description": "Save ChatGPT, Claude and Gemini chat snapshots locally. Encrypted messages, searchable titles. No uploads or automatic recording.",
   "minimum_chrome_version": "127",
   "permissions": ["storage", "scripting", "unlimitedStorage"],

@@ -1217,24 +1217,95 @@ test("a toolbar handoff restores the reader, rename draft, search and explicit m
   expect(await stored()).toEqual(before);
 });
 
-test("the updated tagline fits popup and archive headers without changing per-view authentication", async () => {
+test("compact header keeps ordered SVG controls and distinct lock states across themes and view sizes", async () => {
   const initial = await vaultPage(); await create(initial); await initial.close();
-  for (const full of [false, true]) {
-    const page = await context.newPage(); await page.setViewportSize({ width: 480, height: 850 });
-    await page.goto(`chrome-extension://${extensionId}/vault.html${full ? "?view=full" : ""}`);
-    await expect(page.locator("#auth-submit")).toBeEnabled();
-    await expect(page.locator("#lock-state")).toHaveText("LOCKED");
-    await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
-    await expect(page.locator("#lock-state")).toHaveText("UNLOCKED");
-    await expect(page.locator(".identity p")).toHaveText("FROM TEMPORARY TO PERMANENT. YOURS TO KEEP.");
-    await expect(page.getByRole("button", { name: "Lock", exact: true })).toBeInViewport();
-    const caption = (await page.locator(".identity p").boundingBox())!;
-    const actions = (await page.locator(".header-actions").boundingBox())!;
-    expect(caption.x + caption.width).toBeLessThanOrEqual(actions.x);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await page.screenshot({ path: `test-results/hush-tagline-${full ? "archive" : "popup"}.png`, fullPage: true });
-    await page.close();
+  for (const layout of [{ name: "popup", full: false, width: 480 }, { name: "archive", full: true, width: 1280 }, { name: "narrow", full: true, width: 360 }]) {
+    for (const colorScheme of ["light", "dark"] as const) {
+      const page = await context.newPage(); await page.setViewportSize({ width: layout.width, height: 850 });
+      await page.emulateMedia({ colorScheme });
+      await page.goto(`chrome-extension://${extensionId}/vault.html${layout.full ? "?view=full" : ""}`);
+      await expect(page.locator("#auth-submit")).toBeEnabled();
+      await expect(page.locator("#lock-state")).toHaveText("LOCKED");
+      await expect(page.getByRole("button", { name: "Vault locked", exact: true })).toBeDisabled();
+      await expect(page.locator(".identity p")).toHaveCount(0);
+      expect(await page.locator(".header-actions button").evaluateAll(nodes => nodes.map(node => node.id))).toEqual(["expand", "settings", "lock"]);
+      await expect(page.locator("#expand svg, #settings svg, #lock svg")).toHaveCount(3);
+      await expect(page.locator("#view-arrow")).toHaveAttribute("d", layout.full ? "M17 7 7 17M7 7v10h10" : "M7 17 17 7M7 7h10v10");
+      const controls = await page.locator(".header-actions button").evaluateAll(nodes => nodes.map(node => {
+        const box = node.getBoundingClientRect(), icon = node.querySelector("svg")!.getBoundingClientRect();
+        return { x: box.x, y: box.y, width: box.width, height: box.height, dx: icon.x + icon.width / 2 - box.x - box.width / 2, dy: icon.y + icon.height / 2 - box.y - box.height / 2 };
+      }));
+      for (const control of controls) {
+        expect(control.y).toBe(controls[0]!.y); expect(control.width).toBe(36); expect(control.height).toBe(36);
+        expect(Math.abs(control.dx)).toBeLessThan(1); expect(Math.abs(control.dy)).toBeLessThan(1);
+      }
+      expect(controls[0]!.x).toBeLessThan(controls[1]!.x); expect(controls[1]!.x).toBeLessThan(controls[2]!.x);
+      const lockedColor = await page.locator("#lock").evaluate(node => getComputedStyle(node).color);
+      await page.screenshot({ path: `test-results/hush-ux-${layout.name}-${colorScheme}-locked.png`, fullPage: true });
+      await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+      await expect(page.locator("body")).toHaveAttribute("data-lock-state", "unlocked");
+      await expect(page.locator("#lock-state")).toHaveText("UNLOCKED");
+      await expect(page.getByRole("button", { name: "Lock", exact: true })).toBeEnabled();
+      expect(await page.locator("#lock").evaluate(node => getComputedStyle(node).color)).not.toBe(lockedColor);
+      await expect(page.locator("#lock-shackle")).toHaveAttribute("d", "M8 10V7a4 4 0 0 1 7.5-2");
+      const identity = (await page.locator(".identity").boundingBox())!;
+      const actions = (await page.locator(".header-actions").boundingBox())!;
+      expect(identity.x + identity.width).toBeLessThanOrEqual(actions.x);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await page.screenshot({ path: `test-results/hush-ux-${layout.name}-${colorScheme}-unlocked.png`, fullPage: true });
+      await page.locator("#lock").click();
+      await expect(page.locator("body")).toHaveAttribute("data-lock-state", "locked");
+      await expect(page.locator("#lock-state")).toHaveText("LOCKED");
+      expect(await page.locator("#lock").evaluate(node => getComputedStyle(node).color)).toBe(lockedColor);
+      await page.close();
+    }
   }
+});
+
+test("conversation rows integrate equal-height delete controls and preserve long titles and save feedback", async () => {
+  const source = await site();
+  const created = await createEncryptedVault(password);
+  let saved = created.vault;
+  const titles = ["Notes on orbital mechanics", "A much longer synthetic title that spans several lines without pushing Delete outside its conversation card", "Repeated observations"];
+  for (const title of titles) saved = await addConversation(saved, created.key, title, { version: 1, sourceUrl: source.url(), messages: [{ role: "user", content: "Synthetic layout fixture" }] });
+  await worker.evaluate(value => chrome.storage.local.set({ quietVault: value }), saved);
+  const page = await vaultPage(source); await page.setViewportSize({ width: 480, height: 850 });
+  await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await expect(page.locator("#lock-state")).toHaveText("UNLOCKED");
+  await expect(page.locator("#source-title svg")).toBeVisible();
+  await expect(page.locator("#source-title")).toHaveText("ChatGPT to Your device");
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    for (const width of [480, 1280, 360]) {
+      await page.setViewportSize({ width, height: 850 });
+      const rows = await page.locator(".record-row").evaluateAll(nodes => nodes.map(node => {
+        const row = node.getBoundingClientRect(), record = node.querySelector(".record")!.getBoundingClientRect(), remove = node.querySelector(".delete-conversation")!.getBoundingClientRect();
+        return { height: row.height, recordHeight: record.height, deleteHeight: remove.height, top: record.y - remove.y, right: remove.right - row.right };
+      }));
+      expect(rows).toHaveLength(3);
+      for (const row of rows) { expect(row.height).toBe(90); expect(row.recordHeight).toBe(row.deleteHeight); expect(row.top).toBe(0); expect(row.right).toBeLessThanOrEqual(0); }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await page.screenshot({ path: `test-results/hush-ux-records-${width}-${colorScheme}.png`, fullPage: true });
+    }
+  }
+  await page.setViewportSize({ width: 480, height: 850 });
+  await expect(page.locator(".record").filter({ hasText: titles[1] })).toHaveAttribute("title", titles[1]!);
+  await page.locator(".record").filter({ hasText: titles[1] }).click();
+  await expect(page.locator("#reader-title")).toHaveText(titles[1]!);
+  await page.locator("#close-reader").click();
+  const before = await stored(); page.once("dialog", dialog => dialog.dismiss());
+  await page.getByRole("button", { name: `Delete conversation: ${titles[1]}`, exact: true }).click();
+  expect(await stored()).toEqual(before);
+  await page.locator("#search").fill("no-such-title");
+  await expect(page.locator("#empty small")).toHaveText("Try a different title or provider.");
+  await page.locator("#search").fill("");
+  await save(page, "New synthetic capture");
+  await expect(page.locator("#notice")).toHaveText("Saved locally · Contents encrypted.");
+  const notice = (await page.locator("#notice").boundingBox())!;
+  expect(notice.height).toBeLessThan(40);
+  await page.screenshot({ path: "test-results/hush-ux-saved.png", fullPage: true });
+  await page.locator("#lock").click();
+  for (const button of await page.locator(".delete-conversation").all()) await expect(button).toBeDisabled();
 });
 
 test("lock branding and helpful copy match across temporary ChatGPT and Claude chats", async () => {
@@ -1259,8 +1330,9 @@ test("lock branding and helpful copy match across temporary ChatGPT and Claude c
     await expect(page.locator(".mark")).toHaveText("");
     await expect(page.locator(".mark svg")).toBeVisible();
     await expect(page.locator(".mark svg path")).toHaveAttribute("d", lockPath!);
-    await expect(page.locator("#source-title")).toHaveText(`${host === "claude.ai" ? "Claude" : "ChatGPT"} → your device`);
-    await expect(page.locator("#source-status")).toHaveText("Save temporary chats locally.");
+    await expect(page.locator("#source-title")).toHaveText(`${host === "claude.ai" ? "Claude" : "ChatGPT"} to Your device`);
+    await expect(page.locator("#source-title svg")).toBeVisible();
+    await expect(page.locator("#source-status")).toHaveText("Temporary chat detected.");
     if (host === "chatgpt.com") {
       await expect(page.locator("#auth-description")).toHaveText("Choose a passphrase. Only encrypted messages are written to this device.");
       await create(page); await page.locator("#lock").click();
@@ -1473,7 +1545,7 @@ test("the active Temporary Chat heading shows the lock on new and existing ChatG
     await expect(source.locator("#mode")).toHaveAttribute("aria-pressed", "false");
     await expect(source.locator("#quiet-vault-button")).toBeVisible();
     const page = await vaultPage(source);
-    await expect(page.locator("#source-status")).toHaveText("Save temporary chats locally.");
+    await expect(page.locator("#source-status")).toHaveText("Temporary chat detected.");
     await source.evaluate(() => {
       document.querySelector("main")!.insertAdjacentHTML("beforeend", '<div data-message-author-role="user">Another sent message</div><div data-message-author-role="assistant">Another answer</div>');
       history.replaceState({}, "", "/c/after-send-without-flag");
@@ -1542,7 +1614,7 @@ test("missing receivers reconnect on inspect and capture without reloading the c
   await source.locator("#composer").fill("keep my unsent draft");
   await disconnectSource(source);
   const page = await vaultPage(source);
-  await expect(page.locator("#source-status")).toHaveText("Save temporary chats locally.");
+  await expect(page.locator("#source-status")).toHaveText("Temporary chat detected.");
   await expect(source.locator("#quiet-vault-button")).toHaveCount(1);
   await expect(source.locator("body")).toHaveAttribute("data-survived", "same-document");
   await expect(source.locator("#composer")).toHaveValue("keep my unsent draft");
@@ -1595,7 +1667,7 @@ test("reconnecting retires a pre-upgrade button whose old observer has no teardo
     refresh();
   });
   const page = await vaultPage(source);
-  await expect(page.locator("#source-status")).toHaveText("Save temporary chats locally.");
+  await expect(page.locator("#source-status")).toHaveText("Temporary chat detected.");
   await expect(source.locator("#quiet-vault-button")).toHaveCount(1);
   await expect(source.locator('[data-legacy-test="true"]')).toHaveAttribute("id", "hush-retired-button");
   await expect(source.locator('[data-legacy-test="true"]')).toBeHidden();
@@ -1633,7 +1705,7 @@ test("permission failures show an actionable retry instead of a raw connection e
     });
   }
   await page!.locator("#reconnect").click();
-  await expect(page!.locator("#source-status")).toHaveText("Save temporary chats locally.");
+  await expect(page!.locator("#source-status")).toHaveText("Temporary chat detected.");
   await expect(page!.locator("#reconnect")).toBeHidden();
   await save(page!, "After retry");
 });
@@ -1651,7 +1723,7 @@ test("reloading Hush reconnects existing tabs and preserves the vault without pa
   worker = await nextWorker;
   await expect(source.locator("#quiet-vault-button")).toHaveCount(1);
   const reopened = await vaultPage(source);
-  await expect(reopened.locator("#source-status")).toHaveText("Save temporary chats locally.");
+  await expect(reopened.locator("#source-status")).toHaveText("Temporary chat detected.");
   await expect(source.locator("#quiet-vault-button")).toHaveCount(1);
   await expect(source.locator("body")).toHaveAttribute("data-survived", "same-document");
   await expect(source.locator("#composer")).toHaveValue("draft survives extension reload");
@@ -1846,7 +1918,7 @@ test("an existing ChatGPT conversation needs only the URL flag and follows URL-o
   await expect(source.locator("header, h1, h2, [role=heading]")).toHaveCount(0);
   await expect(source.locator("#quiet-vault-button")).toBeVisible();
   const page = await vaultPage(source);
-  await expect(page.locator("#source-status")).toHaveText("Save temporary chats locally.");
+  await expect(page.locator("#source-status")).toHaveText("Temporary chat detected.");
   await source.evaluate(() => { history.replaceState({}, "", "/c/regular-without-mode-ui"); });
   await expect(source.locator("#quiet-vault-button")).toHaveCount(0);
   await source.evaluate(() => { history.replaceState({}, "", "/c/existing-without-mode-ui?temporary-chat=true"); });
@@ -1874,7 +1946,7 @@ test("ChatGPT first send keeps the lock after the URL flag and toggle become a s
   await source.locator("#composer").fill("First sent message");
   await source.getByRole("button", { name: "Send test message" }).click();
   const page = await vaultPage(source);
-  await expect(page.locator("#source-status")).toHaveText("Save temporary chats locally.");
+  await expect(page.locator("#source-status")).toHaveText("Temporary chat detected.");
   await expect(source.locator("#quiet-vault-button")).toBeVisible();
   await create(page);
   await page.locator("#capture").click();
@@ -1950,7 +2022,7 @@ test("save, edit title, encrypt, lock, search, unlock, render text safely, and p
     hidden.style.display = "none"; hidden.textContent = "hidden-inner-secret"; element.append(hidden);
   });
   const page = await vaultPage(source);
-  await expect(page.locator("#source-status")).toHaveText("Save temporary chats locally.");
+  await expect(page.locator("#source-status")).toHaveText("Temporary chat detected.");
   await create(page);
   await save(page);
   const data = JSON.stringify(await stored());
@@ -2291,7 +2363,8 @@ test("capture preview preserves formatting and literal user text before saving a
   await page.emulateMedia({ colorScheme: "light" });
   await page.screenshot({ path: "test-results/hush-rich-light.png", fullPage: true, animations: "disabled" });
   await page.emulateMedia({ colorScheme: "dark" });
-  await expect(page.locator(".record.selected")).toHaveCSS("background-color", "rgb(39, 58, 46)");
+  await expect(page.locator(".record.selected")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".record-row").filter({ has: page.locator(".record.selected") })).toHaveCSS("background-color", "rgb(39, 58, 46)");
   await page.screenshot({ path: "test-results/hush-rich-dark.png", fullPage: true, animations: "disabled" });
   await page.setViewportSize({ width: 480, height: 900 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

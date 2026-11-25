@@ -125,9 +125,13 @@ function lock(): void {
 }
 function render(): void {
   $("auth").hidden = !!key;
-  $("lock").hidden = !key;
+  document.body.dataset.lockState = key ? "unlocked" : "locked";
+  $<HTMLButtonElement>("lock").disabled = !key;
+  $("lock").setAttribute("aria-label", key ? "Lock" : "Vault locked");
+  $("lock").title = key ? "Lock vault" : "Vault locked";
+  $("lock-shackle").setAttribute("d", key ? "M8 10V7a4 4 0 0 1 7.5-2" : "M8 10V7a4 4 0 0 1 8 0v3");
   $("lock-state").textContent = key ? "UNLOCKED" : "LOCKED";
-  $("auth-title").textContent = vault ? "Unlock your vault" : "Make a little room for privacy.";
+  $("auth-title").textContent = vault ? "Unlock your vault" : "Create your vault";
   $("auth-description").textContent = vault ? "Enter your passphrase to save or open a conversation." : "Choose a passphrase. Only encrypted messages are written to this device.";
   $("auth-submit").textContent = busy ? "Working…" : vault ? "Unlock" : "Create vault";
   $("confirm-row").hidden = !!vault;
@@ -148,6 +152,7 @@ function renderList(): void {
   for (const record of entries) {
     const button = document.createElement("button"); button.type = "button"; button.className = "record";
     const title = document.createElement("strong"); title.textContent = record.meta.title;
+    button.title = record.meta.title;
     const details = document.createElement("small");
     details.textContent = `${providerName(record.meta.provider)} · ${new Date(record.meta.savedAt).toLocaleDateString()} · ${record.meta.messageCount} messages${key ? "" : " · locked"}`;
     button.append(title, details);
@@ -165,7 +170,8 @@ function renderList(): void {
     row.append(button, remove); list.append(row);
   }
   $("empty").hidden = entries.length > 0;
-  $("empty").querySelector("p")!.textContent = search ? "No matching titles or providers." : "Some conversations are worth keeping.";
+  $("empty").querySelector("p")!.textContent = search ? "No matching titles or providers." : "No saved conversations yet.";
+  $("empty").querySelector("small")!.textContent = search ? "Try a different title or provider." : "Save a chat to start your archive.";
 }
 async function showRecord(id: string, generation: number): Promise<void> {
   if (!key || !vault) { notice("Unlock your vault to read this conversation."); $("passphrase").focus(); return; }
@@ -241,8 +247,8 @@ async function inspectSource(): Promise<void> {
     const { mode, provider } = await chatRequest<{ mode: ChatMode; provider: Provider | null }>("INSPECT_CHAT");
     sourceProvider = provider;
     if (!sourceProvider) throw new Error("Open a supported ChatGPT, Claude or Gemini page to save a chat.");
-    $("source-title").textContent = `${providerName(sourceProvider)} → your device`;
-    $("source-status").textContent = mode === "temporary" ? "Save temporary chats locally." : "Temporary mode is not confirmed. Manual saving is still available after unlocking.";
+    $("source-provider").textContent = providerName(sourceProvider);
+    $("source-status").textContent = mode === "temporary" ? "Temporary chat detected." : "Temporary mode is not confirmed. Manual saving is still available after unlocking.";
   } catch (error) {
     sourceProvider = null;
     $("reconnect").hidden = false;
@@ -492,7 +498,7 @@ $("save-form").addEventListener("submit", event => {
       version: pending.version, sourceUrl: pending.sourceUrl, messages: pending.messages,
     });
     if (!await commit(next, current.revision, generation)) return;
-    cancelSave(); notice("Saved locally. Message contents are encrypted; the title stays searchable.");
+    cancelSave(); notice("Saved locally · Contents encrypted.");
   });
 });
 $("rename-record").addEventListener("click", () => {
@@ -571,7 +577,7 @@ $("restore-form").addEventListener("submit", event => {
     notice("Backup verified and restored locally. The vault is unlocked.");
   });
 });
-$("lock").addEventListener("click", () => { lock(); notice("Locked. Titles remain searchable; messages require your passphrase."); });
+$("lock").addEventListener("click", () => { lock(); notice("Vault locked. Titles remain searchable."); });
 $("cancel-capture").addEventListener("click", () => activeCapture?.cancel());
 $("clear-capture-diagnostic").addEventListener("click", clearCaptureDiagnostic);
 $("copy-capture-diagnostic").addEventListener("click", () => void run(async generation => {
