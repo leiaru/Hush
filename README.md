@@ -1,14 +1,12 @@
 # Hush
 
-*From temporary to permanent. Yours to keep.*
-
-Save ChatGPT, Claude and Gemini conversations to a local encrypted vault. No account, backend, analytics or automatic recording—you choose what to keep.
+Save temporary chats from ChatGPT, Claude and Gemini to a local encrypted vault. No account, backend, analytics or automatic recording—you choose what to keep.
 
 [MIT licensed](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ## What it supports
 
-- **Providers:** ChatGPT, Claude and Gemini, including temporary/incognito chats.
+- **Providers:** ChatGPT, Claude and Gemini.
 - **Images:** User-uploaded images in Gemini, alongside text or in image-only messages. Saved images are still copies of what the page displays, not original-file backups. Image support does not yet cover ChatGPT, Claude, or Gemini's replies.
 - **Reading:** Formatted replies, tables and syntax-highlighted code with a copy button. Search by title or provider, rename conversations, or delete them. Read in the toolbar popup or expand to a full vault tab.
 
@@ -27,15 +25,13 @@ Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**,
 
 ## Save a conversation
 
-1. Open a supported chat, then open Hush from the toolbar or the page's lock icon.
-2. Create a vault with a long, unique passphrase, or unlock your existing vault.
+1. Open a temporary chat. Hush's lock button appears at the side of the page.
+2. Click it to open Hush, then create a vault with a long, unique passphrase or unlock your existing vault.
 3. Choose **Save current chat**, review the preview, adjust the title, and select **Encrypt & save**.
 
-Nothing is saved until you confirm. Regular chats or chats whose temporary status is unknown require an extra confirmation.
+Nothing is saved until you confirm.
 
 ## Settings
-
-Open the gear icon in Hush's header.
 
 ### Session length
 
