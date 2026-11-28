@@ -1,7 +1,9 @@
 [
   ".gitignore",
+  "LICENSE",
   "README.md",
   "SECURITY.md",
+  "THIRD_PARTY_NOTICES.md",
   "native/.gitignore",
   "native/PROTOCOL.md",
   "native/Package.swift",
@@ -72,6 +74,7 @@
   "tests/helpers/passkey.ts",
   "tests/helpers/images.ts",
   "tests/launch.test.ts",
+  "tests/licenses.test.mjs",
   "tests/opening-auth.test.ts",
   "tests/passkey.test.ts",
   "tests/publication.test.mjs",

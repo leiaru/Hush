@@ -2,6 +2,7 @@
   "name": "hush",
   "version": "0.6.7",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Local encrypted snapshots of temporary ChatGPT, Claude and Gemini conversations.",
   "scripts": {

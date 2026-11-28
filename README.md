@@ -2,6 +2,8 @@
 
 *From temporary to permanent. Yours to keep.*
 
+[MIT licensed](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+
 Hush is a Chrome/Chromium Manifest V3 extension for explicitly saving ChatGPT, Claude and Gemini conversations to a local encrypted archive. Message contents and source URLs are encrypted; titles, providers, dates and message counts remain readable and searchable.
 
 No account, backend, analytics, uploads, passive recording or remote scripts. All rendering dependencies are bundled locally.
@@ -114,5 +116,7 @@ Main modules:
 ### Source publication
 
 `publication-files.json` is the explicit source-file allowlist. Run `npm run check:publication` after adding or removing files; new first-party files require review before inclusion. The check rejects missing/unlisted files and symlinks in the publication set and checks for common private-path/transcript markers. Before a commit, run `npm run check:publication -- --staged` to require the complete Git index to match the reviewed working files, scanning staged bytes too. It is an accidental-disclosure safeguard, not a proof that arbitrary prose or encoded content is safe.
+
+The build includes `LICENSE` and `THIRD_PARTY_NOTICES.md` in `dist/` and preserves upstream legal comments. Keep the notices with any redistributed build. When changing dependencies, update the bundled-package inventory and full license texts in the notices, including embedded components; the license tests check bundle coverage and installed license texts but do not replace that review.
 
 Dependencies, build outputs, screenshots, traces, signing material, backups and local tooling state are not source-publication inputs. Do not distribute a ZIP of the entire working directory. Inspect the exact staged tree and any separately built release artifact, including third-party license notices, before publication. Keep private work notes and support records outside the repository.

@@ -9,11 +9,13 @@ const dist = join(root, "dist");
 await rm(dist, { recursive: true, force: true });
 await mkdir(dist, { recursive: true });
 await cp(join(root, "public"), dist, { recursive: true });
+for (const file of ["LICENSE", "THIRD_PARTY_NOTICES.md"]) await cp(join(root, file), join(dist, file));
 await Promise.all(["background", "content", "vault"].map(name => build({
   entryPoints: [join(root, "src", `${name}.ts`)],
   outfile: join(dist, `${name}.js`),
   bundle: true, format: name === "content" ? "iife" : "esm",
-  target: "chrome127", minify: false, sourcemap: false, legalComments: "none",
+  target: "chrome127", minify: false, sourcemap: false, legalComments: "eof",
+  banner: { js: "/*! Hush: bundled and transformed with esbuild. See LICENSE and THIRD_PARTY_NOTICES.md. */" },
 })));
 
 // Generate small local PNG icons without a graphics library or downloaded asset.
