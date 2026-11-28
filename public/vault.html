@@ -76,8 +76,8 @@
     <section id="save-panel" class="card save-panel" hidden aria-labelledby="save-heading">
       <div class="section-heading"><h2 id="save-heading">Give this conversation a home.</h2><button id="cancel-save" class="subtle" data-task>Cancel</button></div>
       <form id="save-form">
-        <label for="chat-title">Title <span class="label-note">readable while locked</span></label>
-        <input id="chat-title" maxlength="200" required data-task>
+        <label for="chat-title">Title <span class="label-note">encrypted with your vault</span></label>
+        <input id="chat-title" maxlength="200" autocomplete="off" required data-task>
         <p id="snapshot-info" class="hint"></p>
         <section class="capture-preview" aria-label="Conversation preview">
           <div class="preview-heading"><span>Preview your snapshot</span><span>Not saved yet</span></div>
@@ -92,14 +92,14 @@
       <section class="archive" aria-labelledby="archive-title">
         <div class="section-heading"><h2 id="archive-title">Your conversations</h2><span id="record-count" class="count">0</span></div>
         <label class="sr-only" for="search">Search titles or provider</label>
-        <input id="search" type="search" placeholder="Search titles or provider…" autocomplete="off">
+        <input id="search" type="search" placeholder="Unlock to search titles…" autocomplete="off" disabled>
         <div id="records" class="records"></div>
         <div id="empty" class="empty"><p>No saved conversations yet.</p><small>Save a chat to start your archive.</small></div>
       </section>
       <section id="reader" class="reader" hidden aria-label="Saved conversation">
         <div class="section-heading"><h2 id="reader-title"></h2><div class="button-row reader-actions"><button id="rename-record" class="subtle" aria-controls="rename-form" aria-expanded="false" data-task>Rename</button><button id="close-reader" class="subtle" aria-label="Close saved conversation">Close</button></div></div>
     <form id="rename-form" class="rename-editor" hidden>
-      <label for="rename-title">Transcript title <span class="label-note">readable while locked</span></label>
+      <label for="rename-title">Transcript title <span class="label-note">encrypted with your vault</span></label>
       <input id="rename-title" maxlength="200" required autocomplete="off" data-task>
       <div class="button-row"><button class="primary" type="submit" data-task>Save title</button><button id="cancel-rename" class="subtle" type="button" data-task>Cancel</button></div>
     </form>
@@ -121,7 +121,7 @@
   </main>
   <footer>
     <div class="button-row"><button id="export" class="subtle" data-task disabled>Export backup</button><button id="restore" class="subtle" data-task>Restore backup</button></div>
-    <p>Messages encrypted · Titles & provider readable</p>
+    <p>Titles & messages encrypted · Provider readable</p>
     <p class="footnote">Back up before removing the extension or browser profile. No passphrase recovery. Sessions have a fixed expiry; choose their length in Settings.</p>
   </footer>
 </body>

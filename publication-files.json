@@ -73,6 +73,7 @@
   "tests/images.test.ts",
   "tests/helpers/passkey.ts",
   "tests/helpers/images.ts",
+  "tests/helpers/legacy-vault.ts",
   "tests/launch.test.ts",
   "tests/licenses.test.mjs",
   "tests/opening-auth.test.ts",
@@ -81,5 +82,6 @@
   "tests/session.test.ts",
   "tests/transfer.test.ts",
   "tests/touch-id.test.ts",
+  "tests/title-encryption.test.ts",
   "tsconfig.json"
 ]

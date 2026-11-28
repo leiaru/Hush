@@ -3,7 +3,8 @@ import type { BrowserContext, Page, Worker } from "@playwright/test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createVault as createEncryptedVault, addConversation } from "../../src/crypto";
+import { createVault as createEncryptedVault, addConversation, openTitle, unlockVault } from "../../src/crypto";
+import { createLegacyVault } from "../helpers/legacy-vault";
 import { validateVault } from "../../src/schema";
 import { installFakePasskeys } from "../helpers/passkey";
 import { syntheticImage } from "../helpers/images";
@@ -951,7 +952,12 @@ test("encrypted vaults above the browser message ceiling read, rename, reopen an
       hash: Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(record.sealed.ciphertext)))).join(",") })));
   });
   const before = await state();
-  let page = await vaultPage(undefined, 60_000); await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  let page = await vaultPage(undefined, 60_000);
+  await expect(page.locator(".record")).toHaveCount(0);
+  await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  // The complete near-capacity vault crosses the bounded port twice during unlock.
+  // Titles now appear only after that authentication, never in the locked index.
+  await expect(page.locator("#lock-state")).toHaveText("UNLOCKED", { timeout: 60_000 });
   await expect(page.locator(".record")).toHaveCount(9);
   await page.locator(".record").first().click(); await expect(page.locator("#read-content img")).toHaveCount(1);
   await page.getByRole("button", { name: "Rename", exact: true }).click(); await page.locator("#rename-title").fill("Large renamed snapshot");
@@ -960,7 +966,9 @@ test("encrypted vaults above the browser message ceiling read, rename, reopen an
   const after = await state(); expect(after.slice(1)).toEqual(before.slice(1));
   expect(after[0]!.meta.id).toBe(before[0]!.meta.id); expect(after[0]!.hash).not.toBe(before[0]!.hash);
   await page.close(); page = await vaultPage(undefined, 60_000);
+  await expect(page.locator(".record")).toHaveCount(0);
   await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await expect(page.locator("#lock-state")).toHaveText("UNLOCKED", { timeout: 60_000 });
   await page.locator(".record").first().click(); await expect(page.locator("#reader-title")).toHaveText("Large renamed snapshot");
   const downloadEvent = page.waitForEvent("download"); await page.locator("#export").click();
   const backupPath = (await (await downloadEvent).path())!;
@@ -1274,6 +1282,7 @@ test("conversation rows integrate equal-height delete controls and preserve long
   await expect(page.locator("#lock-state")).toHaveText("UNLOCKED");
   await expect(page.locator("#source-title svg")).toBeVisible();
   await expect(page.locator("#source-title")).toHaveText("ChatGPT to Your device");
+  await expect(page.locator(".record-row")).toHaveCount(3);
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme });
     for (const width of [480, 1280, 360]) {
@@ -1300,12 +1309,13 @@ test("conversation rows integrate equal-height delete controls and preserve long
   await expect(page.locator("#empty small")).toHaveText("Try a different title or provider.");
   await page.locator("#search").fill("");
   await save(page, "New synthetic capture");
-  await expect(page.locator("#notice")).toHaveText("Saved locally · Contents encrypted.");
+  await expect(page.locator("#notice")).toHaveText("Saved locally · Titles & contents encrypted.");
   const notice = (await page.locator("#notice").boundingBox())!;
   expect(notice.height).toBeLessThan(40);
   await page.screenshot({ path: "test-results/hush-ux-saved.png", fullPage: true });
   await page.locator("#lock").click();
-  for (const button of await page.locator(".delete-conversation").all()) await expect(button).toBeDisabled();
+  await expect(page.locator(".delete-conversation")).toHaveCount(0);
+  await expect(page.locator("#search")).toBeDisabled();
 });
 
 test("lock branding and helpful copy match across temporary ChatGPT and Claude chats", async () => {
@@ -1334,7 +1344,7 @@ test("lock branding and helpful copy match across temporary ChatGPT and Claude c
     await expect(page.locator("#source-title svg")).toBeVisible();
     await expect(page.locator("#source-status")).toHaveText("Temporary chat detected.");
     if (host === "chatgpt.com") {
-      await expect(page.locator("#auth-description")).toHaveText("Choose a passphrase. Only encrypted messages are written to this device.");
+      await expect(page.locator("#auth-description")).toHaveText("Choose a passphrase. Titles and messages are encrypted on this device.");
       await create(page); await page.locator("#lock").click();
     }
     await expect(page.locator("#auth-title")).toHaveText("Unlock your vault");
@@ -1446,7 +1456,8 @@ test("the original page-lock fallback opens one archive tab on popup rejection w
     const archive = await opened;
     await expect(archive.locator("#auth-submit")).toBeEnabled();
     await expect(archive.locator("#lock-state")).toHaveText("LOCKED");
-    await expect(archive.locator(".record strong")).toHaveText("Preserve this record");
+    await expect(archive.locator(".record")).toHaveCount(0);
+    await expect(archive.locator("#search")).toBeDisabled();
     expect(new URL(archive.url()).searchParams.get("sourceTab")).toBe(String(tab.id));
     expect(new URL(archive.url()).searchParams.get("view")).toBe("full");
     expect(await worker.evaluate(() => (globalThis as typeof globalThis & { launchOptions: unknown[] }).launchOptions)).toEqual([{ windowId: tab.windowId }]);
@@ -1458,6 +1469,9 @@ test("the original page-lock fallback opens one archive tab on popup rejection w
     await expect(controller.locator("#chat-title")).toHaveValue("Keep this other draft");
     await expect(controller.locator("#preview-content .message")).toHaveCount(2);
     await expect(controller.locator("#lock-state")).toHaveText("UNLOCKED");
+    await archive.locator("#passphrase").fill(password); await archive.locator("#auth-submit").click();
+    await expect(archive.locator(".record strong")).toHaveText("Preserve this record");
+    expect(await stored()).toEqual(before);
   } finally {
     await worker.evaluate(() => {
       const scope = globalThis as typeof globalThis & { originalOpenPopup?: typeof chrome.action.openPopup; launchOptions?: unknown[] };
@@ -1728,7 +1742,12 @@ test("reloading Hush reconnects existing tabs and preserves the vault without pa
   await expect(source.locator("body")).toHaveAttribute("data-survived", "same-document");
   await expect(source.locator("#composer")).toHaveValue("draft survives extension reload");
   expect(await stored()).toEqual(before);
+  await expect(reopened.locator("#lock-state")).toHaveText("LOCKED");
+  await expect(reopened.locator(".record")).toHaveCount(0);
+  await expect(reopened.locator("#search")).toBeDisabled();
+  await reopened.locator("#passphrase").fill(password); await reopened.locator("#auth-submit").click();
   await expect(reopened.locator(".record")).toContainText("Survives extension reload");
+  expect(await stored()).toEqual(before);
 });
 
 test("ChatGPT keeps the lock after first send with an unchanged temporary URL and user-bubble markup", async () => {
@@ -2026,7 +2045,7 @@ test("save, edit title, encrypt, lock, search, unlock, render text safely, and p
   await create(page);
   await save(page);
   const data = JSON.stringify(await stored());
-  expect(data).toContain("A title I chose");
+  expect(data).not.toContain("A title I chose");
   expect(data).not.toContain(secret);
   expect(data).not.toContain(password);
   expect(data).not.toContain("Unsent draft");
@@ -2043,8 +2062,10 @@ test("save, edit title, encrypt, lock, search, unlock, render text safely, and p
   await page.screenshot({ path: "test-results/hush-unlocked.png", fullPage: true });
   await page.locator("#lock").click();
   await expect(page.locator("#read-content")).toHaveText("");
-  await page.locator("#search").fill("title I chose");
-  await expect(page.locator(".record")).toHaveCount(1);
+  await expect(page.locator("#search")).toBeDisabled();
+  await expect(page.locator("#search")).toHaveValue("");
+  await expect(page.locator(".record")).toHaveCount(0);
+  expect(await page.locator("body").innerHTML()).not.toContain("A title I chose");
   await page.locator("#passphrase").fill("this is the wrong password");
   await page.locator("#auth-submit").click();
   await expect(page.locator("#notice")).toContainText("Could not unlock");
@@ -2057,7 +2078,9 @@ test("save, edit title, encrypt, lock, search, unlock, render text safely, and p
   await page.close();
   const reopened = await vaultPage();
   await expect(reopened.locator("#lock-state")).toHaveText("LOCKED");
-  await expect(reopened.locator(".record")).toContainText("A title I chose");
+  await expect(reopened.locator(".record")).toHaveCount(0);
+  expect(await reopened.locator("body").innerHTML()).not.toContain("A title I chose");
+  await expect(reopened.locator("#search")).toBeDisabled();
   await expect(reopened.locator("#read-content")).toHaveText("");
 });
 
@@ -2089,9 +2112,10 @@ test("list deletion requires unlocking and confirmation, preserves other ciphert
   const source = await site(); const page = await vaultPage(source); await create(page);
   await save(page, "Keep me"); await save(page, "Delete me");
   const before = validateVault((await stored()).quietVault);
-  const kept = before.records.find(record => record.meta.title === "Keep me")!;
+  const kept = before.records[1]!;
+  expect(await openTitle(before, await unlockVault(before, password), kept)).toBe("Keep me");
   await page.locator("#lock").click();
-  await expect(page.getByRole("button", { name: "Delete conversation: Delete me", exact: true })).toBeDisabled();
+  await expect(page.locator(".delete-conversation")).toHaveCount(0);
   await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
   page.once("dialog", dialog => { expect(dialog.message()).toContain("Delete me"); return dialog.dismiss(); });
   await page.getByRole("button", { name: "Delete conversation: Delete me", exact: true }).click();
@@ -2158,13 +2182,17 @@ test("saved transcripts can be renamed, searched, reopened, and backed up withou
   expect(await page.locator("#read-content").innerHTML()).toBe(content);
   const renamed = validateVault((await stored()).quietVault);
   expect(renamed.records).toHaveLength(1);
-  expect(renamed.records[0]!.meta).toEqual({ ...before.records[0]!.meta, title: "A broader theme 🌿" });
+  expect({ ...renamed.records[0]!.meta, title: null }).toEqual({ ...before.records[0]!.meta, title: null });
+  expect(await openTitle(renamed, await unlockVault(renamed, password), renamed.records[0]!)).toBe("A broader theme 🌿");
+  expect(JSON.stringify(renamed)).not.toContain("A broader theme 🌿");
   expect(renamed.records[0]!.sealed.iv).not.toBe(before.records[0]!.sealed.iv);
   expect(JSON.stringify(renamed)).not.toContain("Words stay together");
   await page.locator("#search").fill("Original question"); await expect(page.locator(".record")).toHaveCount(0);
   await page.locator("#search").fill("broader theme"); await expect(page.locator(".record")).toHaveCount(1);
   await page.locator("#lock").click();
-  await expect(page.locator(".record strong")).toHaveText("A broader theme 🌿");
+  await expect(page.locator(".record")).toHaveCount(0);
+  await expect(page.locator("#search")).toHaveValue("");
+  expect(await page.locator("body").innerHTML()).not.toContain("A broader theme 🌿");
   await expect(page.locator("#rename-record")).toBeHidden();
   await page.close();
   const reopened = await vaultPage(source);
@@ -2175,7 +2203,7 @@ test("saved transcripts can be renamed, searched, reopened, and backed up withou
   expect(await reopened.locator("#read-content").innerHTML()).toBe(content);
   const downloadEvent = reopened.waitForEvent("download"); await reopened.locator("#export").click();
   const bytes = await readFile((await (await downloadEvent).path())!);
-  expect(bytes.toString()).toContain("A broader theme 🌿");
+  expect(bytes.toString()).not.toContain("A broader theme 🌿");
   expect(bytes.toString()).not.toContain("Words stay together");
   await reopened.locator("#restore").click();
   await reopened.locator("#backup-file").setInputFiles({ name: "renamed.hush.json", mimeType: "application/json", buffer: bytes });
@@ -2205,7 +2233,8 @@ test("cancelling, Escape, closing, and locking discard unsaved title edits", asy
     if (cancel === "close") await page.locator(".record").click();
   }
   await expect(page.locator("#read-content")).toHaveText("");
-  await expect(page.locator(".record strong")).toHaveText("Keep this title");
+  await expect(page.locator(".record")).toHaveCount(0);
+  expect(await page.locator("body").innerHTML()).not.toContain("Keep this title");
 });
 
 test("a stale archive window cannot overwrite another window's renamed title", async () => {
@@ -2263,6 +2292,169 @@ test("locking during title encryption prevents a late rename commit or restored 
   expect(await stored()).toEqual(before);
 });
 
+test("legacy titles migrate on unlock without rewriting conversations or exposing a locked index", async () => {
+  const body = { version: 1 as const, sourceUrl: "https://chatgpt.com/c/synthetic", messages: [{ role: "user" as const, content: "Legacy synthetic body" }] };
+  const { vault: legacy } = await createLegacyVault(password, [{ title: "Legacy private heading", body }]);
+  await worker.evaluate(vault => chrome.storage.local.set({ quietVault: vault }), legacy);
+  const page = await vaultPage();
+  await expect(page.locator(".record")).toHaveCount(0);
+  await expect(page.locator("#search")).toBeDisabled();
+  await expect(page.locator("#export")).toBeDisabled();
+  expect(await page.locator("body").innerHTML()).not.toContain("Legacy private heading");
+  await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await expect(page.locator(".record strong")).toHaveText("Legacy private heading");
+  const upgraded = validateVault((await stored()).quietVault);
+  expect(upgraded.version).toBe(2); expect(upgraded.kdf).toEqual(legacy.kdf); expect(upgraded.check).toEqual(legacy.check);
+  expect(upgraded.records[0]!.sealed).toEqual(legacy.records[0]!.sealed);
+  expect(JSON.stringify(await stored())).not.toContain("Legacy private heading");
+  await page.locator("#search").fill("private heading"); await expect(page.locator(".record")).toHaveCount(1);
+  await page.locator(".record").click(); await expect(page.locator("#read-content")).toContainText("Legacy synthetic body");
+  await page.locator("#lock").click(); await expect(page.locator("#search")).toHaveValue("");
+  expect(await page.locator("body").innerHTML()).not.toContain("Legacy private heading");
+  const download = page.waitForEvent("download"); await page.locator("#export").click();
+  const bytes = await readFile((await (await download).path())!);
+  expect(bytes.toString()).not.toContain("Legacy private heading");
+  expect(JSON.parse(bytes.toString()).version).toBe(2);
+});
+
+test("legacy backup restore authenticates and upgrades before replacing the local vault", async () => {
+  const { vault: legacy } = await createLegacyVault(password, [{ title: "Imported legacy heading", body: {
+    version: 1, sourceUrl: "https://claude.ai/chat/synthetic", messages: [{ role: "assistant", content: "Legacy backup body" }],
+  } }]);
+  const page = await vaultPage(); await create(page);
+  const original = await stored();
+  await page.locator("#restore").click();
+  const upload = async (value: unknown) => {
+    await page.locator("#backup-file").setInputFiles({ name: "legacy.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(value)) });
+    await page.locator("#backup-password").fill(password); await page.locator("#replace-confirm").check();
+    await page.getByRole("button", { name: "Verify & restore" }).click();
+  };
+  const forged = structuredClone(legacy); forged.records[0]!.meta.title = "Forged legacy heading";
+  await upload(forged); await expect(page.locator("#notice")).toContainText("Could not unlock");
+  expect(await stored()).toEqual(original);
+  await upload(legacy); await expect(page.locator("#notice")).toContainText("Backup verified and restored");
+  await expect(page.locator(".record strong")).toHaveText("Imported legacy heading");
+  const restored = validateVault((await stored()).quietVault);
+  expect(restored.version).toBe(2); expect(restored.records[0]!.sealed).toEqual(legacy.records[0]!.sealed);
+  expect(JSON.stringify(await stored())).not.toContain("Imported legacy heading");
+});
+
+test("passkey enrollment survives title migration and unlocks the upgraded vault", async () => {
+  const { vault: legacy } = await createLegacyVault(password, [{ title: "Passkey legacy heading", body: {
+    version: 1, sourceUrl: "https://chatgpt.com/c/synthetic", messages: [{ role: "user", content: "Passkey migration body" }],
+  } }]);
+  await worker.evaluate(vault => chrome.storage.local.set({ quietVault: vault }), legacy);
+  let page = await vaultPage();
+  await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await expect(page.locator(".record")).toHaveCount(1);
+  await page.evaluate(installFakePasskeys, fakeJwk);
+  await page.locator("#settings").click(); await page.locator("#touch-toggle").click();
+  await page.locator("#touch-passphrase").fill(password); await page.getByRole("button", { name: "Enable Touch ID", exact: true }).click();
+  await expect(page.locator("#touch-status")).toContainText("enabled and verified");
+  const enrollment = (await stored()).hushPasskey;
+  await page.close();
+  // Same key/check/enrollment as a pre-upgrade installation; only the old vault is reseeded.
+  await worker.evaluate(vault => chrome.storage.local.set({ quietVault: vault }), legacy);
+  page = await vaultPage(); await page.evaluate(installFakePasskeys, fakeJwk);
+  await page.locator("#touch-unlock").click();
+  await expect(page.locator(".record strong")).toHaveText("Passkey legacy heading");
+  expect((await stored()).hushPasskey).toEqual(enrollment);
+  expect(validateVault((await stored()).quietVault).version).toBe(2);
+  await page.locator("#lock").click(); await page.locator("#touch-unlock").click();
+  await expect(page.locator(".record strong")).toHaveText("Passkey legacy heading");
+});
+
+for (const stop of ["lock", "competing write"] as const) test(`legacy title migration cannot commit after ${stop}`, async () => {
+  const { vault: legacy } = await createLegacyVault(password, [{ title: "Migration secret heading", body: {
+    version: 1, sourceUrl: "https://chatgpt.com/c/synthetic", messages: [{ role: "user", content: "Migration body" }],
+  } }]);
+  await worker.evaluate(vault => chrome.storage.local.set({ quietVault: vault }), legacy);
+  const page = await vaultPage();
+  await page.evaluate(() => {
+    const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+    let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
+    let finished!: () => void; (window as any).titleCryptoDone = new Promise<void>(resolve => { finished = resolve; });
+    (window as any).releaseTitle = release; (window as any).titleStarted = false;
+    Object.defineProperty(crypto.subtle, "encrypt", { configurable: true, value: async (...args: Parameters<SubtleCrypto["encrypt"]>) => {
+      (window as any).titleStarted = true; await gate;
+      try { return await encrypt(...args); } finally { finished(); }
+    } });
+  });
+  await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await expect.poll(() => page.evaluate(() => (window as any).titleStarted)).toBe(true);
+  let expected = legacy;
+  if (stop === "lock") await page.locator("#lock").click();
+  else {
+    expected = { ...legacy, revision: crypto.randomUUID(), records: [] };
+    await worker.evaluate(vault => chrome.storage.local.set({ quietVault: vault }), expected);
+  }
+  await page.evaluate(async () => {
+    (window as any).releaseTitle(); await (window as any).titleCryptoDone;
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  });
+  if (stop === "competing write") await expect(page.locator("#notice")).toContainText("changed in another window");
+  expect((await stored()).quietVault).toEqual(expected);
+  await expect(page.locator("#lock-state")).toHaveText("LOCKED");
+  await expect(page.locator(".record")).toHaveCount(0);
+  expect(await page.locator("body").innerHTML()).not.toContain("Migration secret heading");
+});
+
+for (const stop of ["lock", "expiry", "pagehide"] as const) test(`late title decryption cannot repopulate the view after ${stop}`, async () => {
+  const created = await createEncryptedVault(password);
+  const saved = await addConversation(created.vault, created.key, "Late synthetic title", {
+    version: 1, sourceUrl: "https://chatgpt.com/c/synthetic", messages: [{ role: "user", content: "Late synthetic body" }],
+  });
+  await worker.evaluate(vault => chrome.storage.local.set({ quietVault: vault }), saved);
+  const page = await vaultPage();
+  await page.evaluate(() => {
+    const decrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+    let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
+    let finished!: () => void; (window as any).titleCryptoDone = new Promise<void>(resolve => { finished = resolve; });
+    (window as any).releaseTitle = release; (window as any).titleStarted = false;
+    Object.defineProperty(crypto.subtle, "decrypt", { configurable: true, value: async (...args: Parameters<SubtleCrypto["decrypt"]>) => {
+      const aad = JSON.parse(new TextDecoder().decode((args[0] as AesGcmParams).additionalData));
+      if (aad[2] !== "title") return decrypt(...args);
+      (window as any).titleStarted = true; await gate;
+      try { return await decrypt(...args); } finally { finished(); }
+    } });
+  });
+  await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await expect.poll(() => page.evaluate(() => (window as any).titleStarted)).toBe(true);
+  if (stop === "lock") await page.locator("#lock").click();
+  if (stop === "pagehide") await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+  if (stop === "expiry") await page.evaluate(() => {
+    const expired = Date.now() + 61 * 60_000; Date.now = () => expired; window.dispatchEvent(new Event("focus"));
+  });
+  await page.evaluate(async () => {
+    (window as any).releaseTitle(); await (window as any).titleCryptoDone;
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  });
+  await expect(page.locator("#lock-state")).toHaveText("LOCKED");
+  await expect(page.locator(".record")).toHaveCount(0);
+  await expect(page.locator("#search")).toHaveValue(""); await expect(page.locator("#search")).toBeDisabled();
+  expect(await page.locator("body").innerHTML()).not.toContain("Late synthetic title");
+  expect((await stored()).quietVault).toEqual(saved);
+});
+
+test("failed legacy migration preserves the original and warns before a recovery export", async () => {
+  const { vault: legacy } = await createLegacyVault(password, [{ title: "Damaged legacy heading", body: {
+    version: 1, sourceUrl: "https://chatgpt.com/c/synthetic", messages: [{ role: "user", content: "Damaged legacy body" }],
+  } }]);
+  legacy.records[0]!.meta.title = "Tampered legacy heading";
+  await worker.evaluate(vault => chrome.storage.local.set({ quietVault: vault }), legacy);
+  const page = await vaultPage();
+  await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
+  await expect(page.locator("#notice")).toContainText("Title upgrade could not complete");
+  await expect(page.locator("#lock-state")).toHaveText("LOCKED");
+  expect((await stored()).quietVault).toEqual(legacy);
+  await expect(page.locator("#export")).toHaveText("Export original backup");
+  page.once("dialog", dialog => { expect(dialog.message()).toContain("NOT encrypted"); return dialog.accept(); });
+  const download = page.waitForEvent("download"); await page.locator("#export").click();
+  const bytes = await readFile((await (await download).path())!);
+  expect(JSON.parse(bytes.toString())).toEqual(legacy);
+  await expect(page.locator("#notice")).toContainText("titles are readable");
+});
+
 test("encrypted backup export/restore; wrong passwords and tampering cannot overwrite the vault", async () => {
   const source = await site("chat.openai.com");
   const page = await vaultPage(source);
@@ -2272,7 +2464,7 @@ test("encrypted backup export/restore; wrong passwords and tampering cannot over
   const download = await downloadEvent;
   expect(download.suggestedFilename()).toMatch(/^hush-\d{4}-\d{2}-\d{2}\.hush\.json$/);
   const bytes = await readFile((await download.path())!);
-  expect(bytes.toString()).toContain("Backup title");
+  expect(bytes.toString()).not.toContain("Backup title");
   expect(bytes.toString()).not.toContain(secret);
   const original = JSON.stringify(await stored());
   await page.locator("#restore").click();
@@ -2285,7 +2477,9 @@ test("encrypted backup export/restore; wrong passwords and tampering cannot over
   await upload(bytes, "wrong backup password");
   await expect(page.locator("#notice")).toContainText("Could not unlock");
   expect(JSON.stringify(await stored())).toEqual(original);
-  const corrupted = JSON.parse(bytes.toString()); corrupted.records[0].meta.title = "Forged title";
+  const corrupted = JSON.parse(bytes.toString());
+  const sealedTitle = corrupted.records[0].meta.title;
+  sealedTitle.ciphertext = (sealedTitle.ciphertext[0] === "A" ? "B" : "A") + sealedTitle.ciphertext.slice(1);
   await upload(Buffer.from(JSON.stringify(corrupted)), password);
   await expect(page.locator("#notice")).toContainText("Could not unlock");
   expect(JSON.stringify(await stored())).toEqual(original);
@@ -2311,7 +2505,10 @@ test("default fixed 30-minute expiry clears decrypted UI and the vault remains l
   await expect(page.locator("#lock-state")).toHaveText("LOCKED");
   await expect(page.locator("#read-content")).toHaveText("");
   await expect(page.locator("#notice")).toContainText("fixed session expired");
-  await expect(page.locator(".record")).toHaveCount(1);
+  await expect(page.locator(".record")).toHaveCount(0);
+  await expect(page.locator("#search")).toBeDisabled();
+  await expect(page.locator("#search")).toHaveValue("");
+  expect(await page.locator("body").innerHTML()).not.toContain("A title I chose");
 });
 
 test("capture preview preserves formatting and literal user text before saving a styled conversation", async () => {

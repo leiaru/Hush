@@ -1,4 +1,4 @@
-import { FORMAT, ITERATIONS, base64ToBytes, bytesToBase64, cleanTitle, requireValue, validateConversation, validateVault } from "./schema";
+import { FORMAT, ITERATIONS, base64ToBytes, bytesToBase64, cleanTitle, requireValue, validateConversation, validateRecord, validateVault } from "./schema";
 import type { Conversation, Kdf, Metadata, RecordEntry, Sealed, Vault } from "./schema";
 import { providerForUrl } from "./sites";
 import { verifyImages } from "./image";
@@ -10,9 +10,17 @@ const encoder = new TextEncoder();
 const CHECK = "Quiet Vault: key verification v1";
 const AUTH_ERROR = "Could not unlock: the passphrase is incorrect or the encrypted data was changed/damaged.";
 const checkAad = (kdf: Kdf): string => JSON.stringify([FORMAT, 1, "key-check", kdf.algorithm, kdf.iterations, kdf.salt]);
-const recordAad = (meta: Metadata, kdf: Kdf): string => JSON.stringify([
-  FORMAT, 1, "conversation", kdf.salt, meta.id, meta.title, meta.provider, meta.savedAt, meta.messageCount,
+// Keep body AAD compatible with V1 so migration need not rewrite image-heavy bodies.
+const recordAad = (meta: Metadata, title: string, kdf: Kdf): string => JSON.stringify([
+  FORMAT, 1, "conversation", kdf.salt, meta.id, title, meta.provider, meta.savedAt, meta.messageCount,
 ]);
+const titleAad = (record: RecordEntry, kdf: Kdf): string => JSON.stringify([
+  FORMAT, 2, "title", kdf.salt, record.meta.id, record.meta.provider, record.meta.savedAt,
+  record.meta.messageCount, record.sealed.iv,
+]);
+function requireCurrent(valid: () => boolean): void {
+  requireValue(valid(), "Title operation cancelled. Unlock the vault again to continue.");
+}
 
 async function deriveKey(passphrase: string, kdf: Kdf, extractable = false): Promise<CryptoKey> {
   const bytes = encoder.encode(passphrase);
@@ -46,7 +54,7 @@ export async function createVault(passphrase: string): Promise<{ vault: Vault; k
   const kdf: Kdf = { algorithm: "PBKDF2-SHA-256", iterations: ITERATIONS, salt: bytesToBase64(crypto.getRandomValues(new Uint8Array(32))) };
   const key = await deriveKey(passphrase, kdf);
   const check = await encrypt(key, CHECK, checkAad(kdf));
-  return { key, vault: validateVault({ format: FORMAT, version: 1, revision: crypto.randomUUID(), kdf, check, records: [] }) };
+  return { key, vault: validateVault({ format: FORMAT, version: 2, revision: crypto.randomUUID(), kdf, check, records: [] }) };
 }
 export async function unlockVault(input: Vault, passphrase: string): Promise<CryptoKey> {
   const vault = validateVault(input);
@@ -54,30 +62,90 @@ export async function unlockVault(input: Vault, passphrase: string): Promise<Cry
   requireValue(await decrypt(key, vault.check, checkAad(vault.kdf)) === CHECK, AUTH_ERROR);
   return key;
 }
-export async function addConversation(vault: Vault, key: CryptoKey, title: string, input: Conversation): Promise<Vault> {
+async function readTitle(vault: Vault, key: CryptoKey, record: RecordEntry): Promise<string> {
+  if (vault.version === 1) { requireValue(typeof record.meta.title === "string", AUTH_ERROR); return record.meta.title; }
+  requireValue(typeof record.meta.title !== "string", AUTH_ERROR);
+  try {
+    const title: unknown = JSON.parse(await decrypt(key, record.meta.title, titleAad(record, vault.kdf)));
+    requireValue(typeof title === "string" && cleanTitle(title) === title, AUTH_ERROR);
+    return title;
+  } catch { throw new Error(AUTH_ERROR); }
+}
+export async function openTitle(vault: Vault, key: CryptoKey, input: RecordEntry): Promise<string> {
+  const record = validateRecord(input, vault.version);
+  // A legacy title has no independent tag; authenticate its body before returning it.
+  if (vault.version === 1) await openConversation(vault, key, record);
+  return readTitle(vault, key, record);
+}
+export async function openTitles(input: Vault, key: CryptoKey, valid: () => boolean = () => true): Promise<Map<string, string>> {
+  requireCurrent(valid);
+  const vault = validateVault(input);
+  requireValue(vault.version === 2, "Unlock and upgrade this vault before browsing titles.");
+  const titles = new Map<string, string>();
+  try {
+    for (const record of vault.records) {
+      requireCurrent(valid);
+      const title = await readTitle(vault, key, record);
+      requireCurrent(valid);
+      titles.set(record.meta.id, title);
+    }
+    requireCurrent(valid);
+    return titles;
+  } catch (error) { titles.clear(); throw error; }
+}
+export async function migrateVault(input: Vault, key: CryptoKey, valid: () => boolean = () => true): Promise<Vault> {
+  requireCurrent(valid);
+  const vault = validateVault(input);
+  if (vault.version === 2) return vault;
+  requireValue(await decrypt(key, vault.check, checkAad(vault.kdf)) === CHECK, AUTH_ERROR);
+  requireCurrent(valid);
+  const records: RecordEntry[] = [];
+  for (const record of vault.records) {
+    requireCurrent(valid);
+    // Authenticate every old record before an atomic replacement can be committed.
+    await openConversation(vault, key, record);
+    requireCurrent(valid);
+    const title = await encrypt(key, JSON.stringify(record.meta.title), titleAad(record, vault.kdf));
+    requireCurrent(valid);
+    records.push({ meta: { ...record.meta, title }, sealed: record.sealed });
+  }
+  const migrated = validateVault({ ...vault, version: 2, revision: crypto.randomUUID(), records });
+  requireCurrent(valid);
+  return migrated;
+}
+export async function addConversation(inputVault: Vault, key: CryptoKey, title: string, input: Conversation): Promise<Vault> {
+  const vault = validateVault(inputVault);
+  requireValue(vault.version === 2, "Unlock and upgrade this vault before saving.");
   const body = validateConversation(input);
   await verifyImages(body);
-  const provider = providerForUrl(body.sourceUrl)!;
-  const meta: Metadata = { id: crypto.randomUUID(), title: cleanTitle(title), provider, savedAt: new Date().toISOString(), messageCount: body.messages.length };
-  const sealed = await encrypt(key, JSON.stringify(body), recordAad(meta, vault.kdf));
-  return validateVault({ ...vault, revision: crypto.randomUUID(), records: [{ meta, sealed }, ...vault.records] });
+  const cleaned = cleanTitle(title), provider = providerForUrl(body.sourceUrl)!;
+  const meta: Metadata = { id: crypto.randomUUID(), title: cleaned, provider, savedAt: new Date().toISOString(), messageCount: body.messages.length };
+  const sealed = await encrypt(key, JSON.stringify(body), recordAad(meta, cleaned, vault.kdf));
+  const encryptedTitle = await encrypt(key, JSON.stringify(cleaned), titleAad({ meta, sealed }, vault.kdf));
+  return validateVault({ ...vault, revision: crypto.randomUUID(), records: [{ meta: { ...meta, title: encryptedTitle }, sealed }, ...vault.records] });
 }
-export async function openConversation(vault: Vault, key: CryptoKey, record: RecordEntry): Promise<Conversation> {
-  const body = validateConversation(JSON.parse(await decrypt(key, record.sealed, recordAad(record.meta, vault.kdf))));
+export async function openConversation(vault: Vault, key: CryptoKey, input: RecordEntry): Promise<Conversation> {
+  const record = validateRecord(input, vault.version);
+  const title = await readTitle(vault, key, record);
+  let decoded: unknown;
+  try { decoded = JSON.parse(await decrypt(key, record.sealed, recordAad(record.meta, title, vault.kdf))); }
+  catch { throw new Error(AUTH_ERROR); } // Never surface decrypted JSON fragments in an error.
+  const body = validateConversation(decoded);
   requireValue(providerForUrl(body.sourceUrl) === record.meta.provider && body.messages.length === record.meta.messageCount, AUTH_ERROR);
   await verifyImages(body);
   return body;
 }
 export async function renameConversation(input: Vault, key: CryptoKey, id: string, title: string): Promise<Vault> {
   const vault = validateVault(input);
+  requireValue(vault.version === 2, "Unlock and upgrade this vault before renaming.");
   const cleaned = cleanTitle(title);
   const record = vault.records.find(entry => entry.meta.id === id);
   requireValue(record, "This snapshot no longer exists. Reopen Hush to refresh the archive.");
-  // The title is authenticated additional data, not an independently editable
-  // label. Verify the old record, then reseal the unchanged body with fresh IV/AAD.
+  // The decrypted title remains body AAD: reseal both envelopes with fresh IVs.
   const body = await openConversation(vault, key, record);
-  const meta = { ...record.meta, title: cleaned };
-  const sealed = await encrypt(key, JSON.stringify(body), recordAad(meta, vault.kdf));
+  const sealed = await encrypt(key, JSON.stringify(body), recordAad(record.meta, cleaned, vault.kdf));
+  const encryptedTitle = await encrypt(key, JSON.stringify(cleaned), titleAad({ meta: record.meta, sealed }, vault.kdf));
+  const meta = { ...record.meta, title: encryptedTitle };
   return validateVault({
     ...vault, revision: crypto.randomUUID(),
     records: vault.records.map(entry => entry.meta.id === id ? { meta, sealed } : entry),

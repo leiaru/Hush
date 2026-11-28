@@ -18,15 +18,16 @@ export const STORAGE_KEY = "quietVault";
 
 export type MessageFormat = "plain" | "markdown";
 // V1 stays literal; V2 adds formatting; V3 adds encrypted image attachments.
-// Existing record ciphertext, metadata/AAD and the outer archive identity are unchanged.
+// Message versions are independent of the outer vault's title-encryption version.
 export interface Message { role: "user" | "assistant"; content: string; format?: MessageFormat; attachments?: ImageAttachment[] }
 export interface Conversation { version: 1 | 2 | 3; sourceUrl: string; messages: Message[] }
 export interface Snapshot extends Conversation { provider: Provider; mode: "temporary" | "regular" | "unknown"; suggestedTitle: string }
 export interface Sealed { iv: string; ciphertext: string }
-export interface Metadata { id: string; title: string; provider: Provider; savedAt: string; messageCount: number }
+// V1 titles are plaintext; V2 titles are separately sealed. Validation enforces the version.
+export interface Metadata { id: string; title: string | Sealed; provider: Provider; savedAt: string; messageCount: number }
 export interface RecordEntry { meta: Metadata; sealed: Sealed }
 export interface Kdf { algorithm: "PBKDF2-SHA-256"; iterations: typeof ITERATIONS; salt: string }
-export interface Vault { format: typeof FORMAT; version: 1; revision: string; kdf: Kdf; check: Sealed; records: RecordEntry[] }
+export interface Vault { format: typeof FORMAT; version: 1 | 2; revision: string; kdf: Kdf; check: Sealed; records: RecordEntry[] }
 
 export function requireValue(condition: unknown, message = "Invalid or unsupported vault file."): asserts condition {
   if (!condition) throw new Error(message);
@@ -76,16 +77,23 @@ function uuid(value: unknown): string {
   requireValue(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(result));
   return result;
 }
-function metadata(value: unknown): Metadata {
+function metadata(value: unknown, version: 1 | 2): Metadata {
   const meta = object(value);
   fields(meta, ["id", "title", "provider", "savedAt", "messageCount"]);
   requireValue(meta.provider === "chatgpt" || meta.provider === "claude" || meta.provider === "gemini");
   const savedAt = string(meta.savedAt, 30);
   requireValue(Number.isFinite(Date.parse(savedAt)) && new Date(savedAt).toISOString() === savedAt);
   requireValue(Number.isSafeInteger(meta.messageCount) && Number(meta.messageCount) > 0 && Number(meta.messageCount) <= MAX_MESSAGES);
-  const title = string(meta.title, MAX_TITLE);
-  requireValue(cleanTitle(title) === title);
+  // JSON-escaped titles can use six bytes per UTF-16 code unit, plus quotes and GCM tag.
+  const title = version === 1 ? string(meta.title, MAX_TITLE) : sealed(meta.title, MAX_TITLE * 6 + 18);
+  if (typeof title === "string") requireValue(cleanTitle(title) === title);
   return { id: uuid(meta.id), title, provider: meta.provider, savedAt, messageCount: Number(meta.messageCount) };
+}
+export function validateRecord(value: unknown, version: 1 | 2): RecordEntry {
+  requireValue(version === 1 || version === 2);
+  const record = object(value);
+  fields(record, ["meta", "sealed"]);
+  return { meta: metadata(record.meta, version), sealed: sealed(record.sealed, MAX_SNAPSHOT_BYTES + 16) };
 }
 export function validateConversation(value: unknown): Conversation {
   const body = object(value);
@@ -129,22 +137,20 @@ export function validateVault(value: unknown): Vault {
   requireValue(new TextEncoder().encode(JSON.stringify(value)).length <= MAX_VAULT_BYTES, "The vault exceeds the 128 MiB local storage limit. Export a backup and remove older snapshots.");
   const input = object(value);
   fields(input, ["format", "version", "revision", "kdf", "check", "records"]);
-  requireValue(input.format === FORMAT && input.version === 1);
+  requireValue(input.format === FORMAT && (input.version === 1 || input.version === 2));
+  const version = input.version;
   const kdf = object(input.kdf);
   fields(kdf, ["algorithm", "iterations", "salt"]);
   requireValue(kdf.algorithm === "PBKDF2-SHA-256" && kdf.iterations === ITERATIONS);
   requireValue(Array.isArray(input.records) && input.records.length <= MAX_RECORDS);
-  const records = input.records.map(value => {
-    const record = object(value);
-    fields(record, ["meta", "sealed"]);
-    return { meta: metadata(record.meta), sealed: sealed(record.sealed, MAX_SNAPSHOT_BYTES + 16) };
-  });
+  const records = input.records.map(value => validateRecord(value, version));
   const check = sealed(input.check, 256);
   requireValue(new Set(records.map(record => record.meta.id)).size === records.length);
-  const nonces = [check.iv, ...records.map(record => record.sealed.iv)];
+  const nonces = [check.iv, ...records.flatMap(record => [record.sealed.iv,
+    ...(typeof record.meta.title === "string" ? [] : [record.meta.title.iv])])];
   requireValue(new Set(nonces).size === nonces.length, "The vault contains repeated encryption nonces.");
   return {
-    format: FORMAT, version: 1, revision: uuid(input.revision),
+    format: FORMAT, version, revision: uuid(input.revision),
     kdf: { algorithm: "PBKDF2-SHA-256", iterations: ITERATIONS, salt: base64(kdf.salt, 32, 32) },
     check, records,
   };

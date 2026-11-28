@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { addConversation, createVault, openConversation, renameConversation, unlockVault, verifyBackup } from "../src/crypto";
+import { addConversation, createVault, openConversation, openTitle, renameConversation, unlockVault, verifyBackup } from "../src/crypto";
 import { FORMAT, STORAGE_KEY, ITERATIONS, MAX_VAULT_BYTES, base64ToBytes, bytesToBase64, validateConversation, validateVault } from "../src/schema";
 import type { Conversation } from "../src/schema";
 import { createVaultStore } from "../src/store";
@@ -61,7 +61,7 @@ test("manifest permissions and network policy match the URL gate", async () => {
   assert.doesNotMatch(manifest.content_security_policy.extension_pages, /unsafe-eval|unsafe-inline/);
 });
 
-test("round trip keeps titles readable, contents secret, and keys non-exportable", async () => {
+test("round trip keeps titles and contents secret, and keys non-exportable", async () => {
   const { vault, key } = await createVault(password);
   assert.equal(key.extractable, false);
   assert.equal(vault.kdf.iterations, ITERATIONS);
@@ -73,10 +73,10 @@ test("round trip keeps titles readable, contents secret, and keys non-exportable
   assert.equal(new TextDecoder().decode(legacyCheck), "Quiet Vault: key verification v1");
   await assert.rejects(crypto.subtle.exportKey("raw", key));
   const saved = await addConversation(vault, key, "  Searchable title  ", body);
-  assert.equal(saved.records[0]!.meta.title, "Searchable title");
+  assert.equal(await openTitle(saved, key, saved.records[0]!), "Searchable title");
   assert.equal(saved.records[0]!.meta.provider, "chatgpt");
   const serialized = JSON.stringify(saved);
-  assert.ok(serialized.includes("Searchable title"));
+  assert.ok(!serialized.includes("Searchable title"));
   assert.ok(!serialized.includes("private-secret-9283"));
   assert.ok(!serialized.includes(password));
   assert.ok(!serialized.includes(body.sourceUrl));
@@ -100,7 +100,7 @@ test("wrong passphrase and modified ciphertext, nonce, or readable metadata fail
   const saved = await addConversation(vault, key, "Visible title", body);
   await assert.rejects(unlockVault(saved, "a different passphrase"), /Could not unlock/);
   for (const mutate of [
-    (copy: typeof saved) => { copy.records[0]!.meta.title = "Altered"; },
+    (copy: typeof saved) => { const title = copy.records[0]!.meta.title; assert.notEqual(typeof title, "string"); if (typeof title !== "string") title.ciphertext = (title.ciphertext[0] === "A" ? "B" : "A") + title.ciphertext.slice(1); },
     (copy: typeof saved) => { copy.records[0]!.meta.provider = "claude"; },
     (copy: typeof saved) => { copy.records[0]!.meta.messageCount = 99; },
     (copy: typeof saved) => { copy.records[0]!.meta.savedAt = "2020-01-01T00:00:00.000Z"; },
@@ -178,7 +178,9 @@ test("renaming reseals authenticated titles while preserving legacy/rich bodies,
     const target = before.records[index]!;
     const renamed = await renameConversation(current, key, target.meta.id, `  Broader theme ${index} 🌿  `);
     const record = renamed.records[index]!;
-    assert.deepEqual(record.meta, { ...target.meta, title: `Broader theme ${index} 🌿` });
+    assert.equal(await openTitle(renamed, key, record), `Broader theme ${index} 🌿`);
+    assert.deepEqual({ ...record.meta, title: null }, { ...target.meta, title: null });
+    assert.ok(!JSON.stringify(renamed).includes(`Broader theme ${index}`));
     assert.deepEqual(renamed.records.map(entry => entry.meta.id), before.records.map(entry => entry.meta.id));
     assert.deepEqual(renamed.records[1 - index], before.records[1 - index]);
     assert.deepEqual(renamed.kdf, before.kdf); assert.deepEqual(renamed.check, before.check);
@@ -209,7 +211,9 @@ test("renaming rejects invalid titles, missing snapshots, wrong keys, and tamper
   await assert.rejects(renameConversation(saved, key, crypto.randomUUID(), "New title"), /no longer exists/);
   const wrong = await createVault("a different long passphrase");
   await assert.rejects(renameConversation(saved, wrong.key, id, "New title"), /Could not unlock/);
-  const tampered = structuredClone(saved); tampered.records[0]!.meta.title = "Forged title";
+  const tampered = structuredClone(saved); const encryptedTitle = tampered.records[0]!.meta.title;
+  assert.notEqual(typeof encryptedTitle, "string");
+  if (typeof encryptedTitle !== "string") encryptedTitle.ciphertext = (encryptedTitle.ciphertext[0] === "A" ? "B" : "A") + encryptedTitle.ciphertext.slice(1);
   await assert.rejects(renameConversation(tampered, key, id, "New title"), /Could not unlock/);
   assert.deepEqual(saved, before);
   assert.deepEqual(await openConversation(saved, key, saved.records[0]!), body);

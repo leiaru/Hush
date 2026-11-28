@@ -47,7 +47,7 @@ Once enabled, opening Hush starts authentication automatically. Cancel to use yo
 
 Use **Export backup** to keep an encrypted copy of your vault. **Restore backup replaces the current vault** and requires the backup's original passphrase, even with Touch ID enabled. Keep your passphrase safe: there is no reset or recovery service.
 
-Messages, images and source URLs are encrypted; titles, providers, dates and message counts remain readable. Hush does not upload your conversations. See [SECURITY.md](SECURITY.md) for the security model and limitations. Hush has not been independently security-audited.
+Titles, messages, images and source URLs are encrypted; providers, dates and message counts remain readable. Unlock to browse or search titles. Existing vaults upgrade on the next successful unlock, and older backups can still be restored. Previously exported backups still have readable titles—replace those files with new exports. Hush does not upload your conversations. See [SECURITY.md](SECURITY.md) for the security model and limitations. Hush has not been independently security-audited.
 
 ## Development
 

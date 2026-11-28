@@ -17,7 +17,9 @@ export function createVaultStore(storage: VaultStorage) {
         if (!canCommit()) throw new Error("Local vault operation cancelled.");
         const vault = validateVault(input);
         const current = await storage.read();
-        const revision = current == null ? null : validateVault(current).revision;
+        const currentVault = current == null ? null : validateVault(current);
+        const revision = currentVault?.revision ?? null;
+        if (currentVault?.version === 2 && vault.version === 1) throw new Error("An encrypted-title vault cannot be replaced with the older plaintext-title format. Restore through Hush to upgrade it first.");
         if (revision !== expectedRevision) throw new Error("The vault changed in another window. Reopen this panel and unlock again before saving.");
         if (vault.revision === revision) throw new Error("A vault update needs a fresh revision.");
         if (!canCommit()) throw new Error("Local vault operation cancelled.");
