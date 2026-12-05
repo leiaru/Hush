@@ -18,5 +18,7 @@ export async function createLegacyVault(passphrase: string, entries: { title: st
       additionalData: encoder.encode(aad), tagLength: 128 }, key, encoder.encode(JSON.stringify(body)));
     records.push({ meta, sealed: { iv: bytesToBase64(iv), ciphertext: bytesToBase64(new Uint8Array(ciphertext)) } });
   }
-  return { key, vault: validateVault({ ...vault, version: 1, records }) };
+  // Tests deliberately corrupt these wire fixtures. Production validation now
+  // returns immutable snapshots; clone to model mutable/untrusted stored input.
+  return { key, vault: structuredClone(validateVault({ ...vault, version: 1, records })) };
 }

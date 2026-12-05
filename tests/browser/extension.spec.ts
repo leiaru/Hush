@@ -955,10 +955,10 @@ test("encrypted vaults above the browser message ceiling read, rename, reopen an
   let page = await vaultPage(undefined, 60_000);
   await expect(page.locator(".record")).toHaveCount(0);
   await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
-  // The complete near-capacity vault crosses the bounded port twice during unlock.
-  // Titles now appear only after that authentication, never in the locked index.
+  // Authentication is header-only. The near-capacity archive crosses the port
+  // ONCE afterwards, independently of authentication/capture readiness.
   await expect(page.locator("#lock-state")).toHaveText("UNLOCKED", { timeout: 60_000 });
-  await expect(page.locator(".record")).toHaveCount(9);
+  await expect(page.locator(".record")).toHaveCount(9, { timeout: 60_000 });
   await page.locator(".record").first().click(); await expect(page.locator("#read-content img")).toHaveCount(1);
   await page.getByRole("button", { name: "Rename", exact: true }).click(); await page.locator("#rename-title").fill("Large renamed snapshot");
   await page.getByRole("button", { name: "Save title", exact: true }).click();
@@ -1204,7 +1204,7 @@ test("locking during handoff encryption prevents a late view opening or preview 
   expect(await stored()).toEqual(before);
 });
 
-test("a toolbar handoff restores the reader, rename draft, search and explicit manual confirmation only after unlocking", async () => {
+test("a toolbar handoff restores selection, rename draft, search and confirmation without decrypting the archived body", async () => {
   const source = await site("claude.ai", "regular"); const controller = await vaultPage(source); await create(controller);
   await save(controller, "Keep this conversation", true);
   const page = await vaultPage(source); await page.locator("#passphrase").fill(password); await page.locator("#auth-submit").click();
@@ -1221,7 +1221,7 @@ test("a toolbar handoff restores the reader, rename draft, search and explicit m
   await popupAction(controller, { fill: { "#passphrase": password }, submit: "#auth-form" });
   await expect.poll(async () => (await popupState(controller))?.title).toBe("Not saved yet");
   const restored = await popupState(controller);
-  expect(restored).toMatchObject({ preview: 2, reader: 2, manualConfirmed: true, renameTitle: "Not renamed yet", search: "Keep this" });
+  expect(restored).toMatchObject({ preview: 2, reader: 0, manualConfirmed: true, renameTitle: "Not renamed yet", search: "Keep this" });
   expect(await stored()).toEqual(before);
 });
 

@@ -15,6 +15,7 @@ export const MAX_RECORDS = 1000;
 export const MAX_TITLE = 200;
 // Keep the existing profile's storage entry; branding is not a storage migration.
 export const STORAGE_KEY = "quietVault";
+export const AUTH_HEADER_KEY = "hushAuthHeader";
 
 export type MessageFormat = "plain" | "markdown";
 // V1 stays literal; V2 adds formatting; V3 adds encrypted image attachments.
@@ -57,9 +58,16 @@ export function base64ToBytes(value: string): Uint8Array<ArrayBuffer> {
 }
 function base64(value: unknown, minBytes: number, maxBytes: number): string {
   const result = string(value, Math.ceil(maxBytes / 3) * 4);
-  const bytes = base64ToBytes(result);
-  requireValue(bytes.length >= minBytes && bytes.length <= maxBytes);
-  requireValue(bytesToBase64(bytes) === result);
+  requireValue(result.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(result));
+  const padding = result.endsWith("==") ? 2 : result.endsWith("=") ? 1 : 0;
+  const length = result.length / 4 * 3 - padding;
+  requireValue(length >= minBytes && length <= maxBytes);
+  // Canonical RFC 4648 padding bits, without allocating/round-tripping the
+  // potentially 88 MiB encrypted body merely to validate its encoding.
+  if (padding) {
+    const last = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".indexOf(result[result.length - padding - 1]!);
+    requireValue(last >= 0 && (last & (padding === 2 ? 15 : 3)) === 0);
+  }
   return result;
 }
 function sealed(value: unknown, maxBytes: number): Sealed {
@@ -133,7 +141,26 @@ export function validateConversation(value: unknown): Conversation {
   requireValue(new TextEncoder().encode(JSON.stringify(textOnly)).length <= MAX_CHAT_BYTES, "This snapshot exceeds the 1 MiB text limit.");
   return result;
 }
+/** A copied, bounded header; deliberately never touches records (including during bootstrap). */
+export type AuthHeader = Omit<Vault, "records">;
+export function authHeader(value: unknown): AuthHeader {
+  const input = object(value);
+  requireValue(input.format === FORMAT && (input.version === 1 || input.version === 2));
+  const kdf = object(input.kdf);
+  fields(kdf, ["algorithm", "iterations", "salt"]);
+  requireValue(kdf.algorithm === "PBKDF2-SHA-256" && kdf.iterations === ITERATIONS);
+  return { format: FORMAT, version: input.version, revision: uuid(input.revision),
+    kdf: { algorithm: "PBKDF2-SHA-256", iterations: ITERATIONS, salt: base64(kdf.salt, 32, 32) },
+    check: sealed(input.check, 256) };
+}
+export const sameVaultKey = (a: AuthHeader | null, b: AuthHeader | null): boolean =>
+  JSON.stringify([a?.kdf, a?.check]) === JSON.stringify([b?.kdf, b?.check]);
+
+// Only our deeply frozen output is memoized. Untrusted/mutable input is ALWAYS
+// checked, including nonce uniqueness; neither caller objects nor revisions are trusted.
+const validatedVaults = new WeakSet<object>();
 export function validateVault(value: unknown): Vault {
+  if (value && typeof value === "object" && validatedVaults.has(value)) return value as Vault;
   requireValue(new TextEncoder().encode(JSON.stringify(value)).length <= MAX_VAULT_BYTES, "The vault exceeds the 128 MiB local storage limit. Export a backup and remove older snapshots.");
   const input = object(value);
   fields(input, ["format", "version", "revision", "kdf", "check", "records"]);
@@ -149,9 +176,16 @@ export function validateVault(value: unknown): Vault {
   const nonces = [check.iv, ...records.flatMap(record => [record.sealed.iv,
     ...(typeof record.meta.title === "string" ? [] : [record.meta.title.iv])])];
   requireValue(new Set(nonces).size === nonces.length, "The vault contains repeated encryption nonces.");
-  return {
+  const result: Vault = {
     format: FORMAT, version, revision: uuid(input.revision),
     kdf: { algorithm: "PBKDF2-SHA-256", iterations: ITERATIONS, salt: base64(kdf.salt, 32, 32) },
     check, records,
   };
+  for (const record of records) {
+    if (typeof record.meta.title !== "string") Object.freeze(record.meta.title);
+    Object.freeze(record.meta); Object.freeze(record.sealed); Object.freeze(record);
+  }
+  Object.freeze(records); Object.freeze(result.kdf); Object.freeze(check); Object.freeze(result);
+  validatedVaults.add(result);
+  return result;
 }

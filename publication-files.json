@@ -26,6 +26,7 @@
   "scripts/build.mjs",
   "scripts/check-publication.mjs",
   "src/adapters.ts",
+  "src/auth-storage.ts",
   "src/background.ts",
   "src/capture-bridge.ts",
   "src/capture-client.ts",
@@ -64,6 +65,7 @@
   "tests/browser/fixtures/chatgpt-dil.html",
   "tests/browser/fixtures/gemini.html",
   "tests/browser/popup-auth.spec.ts",
+  "tests/browser/startup-latency.spec.ts",
   "tests/capture-diagnostic.test.ts",
   "tests/capture-order.test.ts",
   "tests/connection.test.ts",
@@ -83,5 +85,6 @@
   "tests/transfer.test.ts",
   "tests/touch-id.test.ts",
   "tests/title-encryption.test.ts",
+  "tests/startup-latency.test.ts",
   "tsconfig.json"
 ]

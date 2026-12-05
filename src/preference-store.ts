@@ -1,9 +1,9 @@
 import { SETTINGS_KEY, PASSKEY_KEY, validateSettings, validatePasskeyEnrollment } from "./settings";
 import { sessionMinutes } from "./session";
 import { vaultIdentity } from "./crypto";
-import type { Vault } from "./schema";
+import type { AuthHeader } from "./schema";
 
-export function createPreferenceStore(io: { read(): Promise<Record<string, unknown>>; write(value: Record<string, unknown>): Promise<void>; vault(): Promise<Vault | null> }) {
+export function createPreferenceStore(io: { read(): Promise<Record<string, unknown>>; write(value: Record<string, unknown>): Promise<void>; vault(): Promise<AuthHeader | null> }) {
   let queue: Promise<unknown> = Promise.resolve();
   function transact<T>(work: () => Promise<T>): Promise<T> {
     const result = queue.then(work); queue = result.catch(() => undefined); return result;

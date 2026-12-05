@@ -1,6 +1,6 @@
 import { addConversation, createVault, openConversation, openTitles, migrateVault, renameConversation, unlockVault, verifyBackup, vaultIdentity, prepareTouchIdKey, sealPasskeyEnrollment, unlockWithPasskey } from "./crypto";
-import { MAX_VAULT_BYTES, validateConversation, validateVault } from "./schema";
-import type { Snapshot, Vault } from "./schema";
+import { MAX_VAULT_BYTES, validateConversation, validateVault, authHeader, sameVaultKey, AUTH_HEADER_KEY } from "./schema";
+import type { Snapshot, Vault, AuthHeader } from "./schema";
 import { providerForUrl, providerName } from "./sites";
 import type { ChatMode, Provider } from "./sites";
 import { clearConversation, renderConversation } from "./render";
@@ -19,6 +19,16 @@ import { requestVault } from "./vault-transfer";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 let vault: Vault | null = null;
+let header: AuthHeader | null = null;
+let headerLoaded = false;
+let archiveReady: Promise<void> = Promise.resolve();
+let archiveStatus = "";
+let viewTouched = false;
+let restoringView = false;
+const timing = (stage: string) => {
+  performance.clearMarks(`hush:${stage}`);
+  performance.mark(`hush:${stage}`); // bounded, structural timings only; no vault data
+};
 let key: CryptoKey | null = null;
 let titles = new Map<string, string>();
 let titleRevision: string | null = null;
@@ -78,7 +88,10 @@ function watchExpiry(): void {
   if (checkExpiry() && key) sessionTimer = setTimeout(watchExpiry, Math.min(60_000, session.remaining()));
 }
 function beginUnlock(unlocked: CryptoKey, method: "passphrase" | "touchId"): void {
-  key = unlocked; authentication = method; session.start(settings.sessionMinutes); watchExpiry(); render();
+  migrationFailed = false;
+  key = unlocked; authentication = method; session.start(settings.sessionMinutes); watchExpiry();
+  performance.clearMarks("hush:capture-ready");
+  timing("authenticated"); render();
 }
 function cancelRename(): void {
   $("rename-form").hidden = true;
@@ -118,6 +131,9 @@ function lock(): void {
   vaultTransfers.clear();
   key = null; authentication = null; busy = false;
   titles.clear(); titleRevision = null;
+  archiveStatus = ""; viewTouched = false; restoringView = false;
+  // Retain only already-loaded ciphertext for locked backup export. Every
+  // subsequent authentication discards it and reloads before accepting writes.
   $<HTMLInputElement>("search").value = "";
   activePasskey?.abort(); activePasskey = null; setupRequested = false;
   session.clear(); clearTimeout(sessionTimer);
@@ -136,22 +152,28 @@ function render(): void {
   $("lock").title = key ? "Lock vault" : "Vault locked";
   $("lock-shackle").setAttribute("d", key ? "M8 10V7a4 4 0 0 1 7.5-2" : "M8 10V7a4 4 0 0 1 8 0v3");
   $("lock-state").textContent = key ? "UNLOCKED" : "LOCKED";
-  $("auth-title").textContent = vault ? "Unlock your vault" : "Create your vault";
-  $("auth-description").textContent = vault ? "Enter your passphrase to save or open a conversation." : "Choose a passphrase. Titles and messages are encrypted on this device.";
-  $("auth-submit").textContent = busy ? "Working…" : vault ? "Unlock" : "Create vault";
-  $("confirm-row").hidden = !!vault;
-  $("create-warning").hidden = !!vault;
-  $<HTMLInputElement>("confirmation").required = !vault;
-  $<HTMLInputElement>("passphrase").minLength = vault ? 1 : 12;
-  $<HTMLInputElement>("passphrase").autocomplete = vault ? "current-password" : "new-password";
+  const exists = !!header || !!enrollment || !headerLoaded;
+  $("auth-title").textContent = exists ? "Unlock your vault" : "Create your vault";
+  $("auth-description").textContent = exists ? "Enter your passphrase to save or open a conversation." : "Choose a passphrase. Titles and messages are encrypted on this device.";
+  $("auth-submit").textContent = busy ? "Working…" : exists ? "Unlock" : "Create vault";
+  $("confirm-row").hidden = exists;
+  $("create-warning").hidden = exists;
+  $<HTMLInputElement>("confirmation").required = !exists;
+  $<HTMLInputElement>("passphrase").minLength = exists ? 1 : 12;
+  $<HTMLInputElement>("passphrase").autocomplete = exists ? "current-password" : "new-password";
   for (const element of document.querySelectorAll<HTMLInputElement | HTMLButtonElement>("[data-task]")) element.disabled = busy || !initialized;
   $<HTMLButtonElement>("export").disabled = busy || !vault || (vault.version === 1 && !migrationFailed);
   $("export").textContent = vault?.version === 1 && migrationFailed ? "Export original backup" : "Export backup";
   $("export").title = vault?.version === 1 ? "Unlock to encrypt titles before exporting. If upgrade fails, an original-format recovery copy is available." : "Export an encrypted backup";
   $<HTMLButtonElement>("capture").disabled = busy || !key || sourceTab === null || sourceProvider === null;
+  $("archive-status").textContent = archiveStatus;
+  $("archive-status").hidden = !archiveStatus;
+  if (!$<HTMLButtonElement>("capture").disabled && !performance.getEntriesByName("hush:capture-ready").length) timing("capture-ready");
   renderList(); renderSettings();
 }
+let listGeneration = 0;
 function renderList(): void {
+  const draw = ++listGeneration;
   const ready = !!key && vault?.version === 2 && titleRevision === vault.revision;
   const input = $<HTMLInputElement>("search");
   input.disabled = busy || !ready;
@@ -160,7 +182,10 @@ function renderList(): void {
   const entries = ready && vault ? vault.records.filter(record => `${titles.get(record.meta.id) ?? ""} ${providerName(record.meta.provider)}`.toLocaleLowerCase().includes(search)) : [];
   $("record-count").textContent = String(vault?.records.length ?? 0);
   const list = $("records"); list.replaceChildren();
-  for (const record of entries) {
+  let offset = 0;
+  const appendBatch = () => {
+    if (draw !== listGeneration || !key || !checkExpiry()) return;
+    for (const record of entries.slice(offset, offset + 40)) {
     const button = document.createElement("button"); button.type = "button"; button.className = "record";
     const name = titles.get(record.meta.id)!;
     const title = document.createElement("strong"); title.textContent = name;
@@ -180,7 +205,11 @@ function renderList(): void {
     remove.addEventListener("click", () => requestDelete(record.meta.id));
     const row = document.createElement("div"); row.className = "record-row";
     row.append(button, remove); list.append(row);
-  }
+    }
+    offset += 40;
+    if (offset < entries.length) setTimeout(appendBatch, 0);
+  };
+  if (entries.length) appendBatch();
   $("empty").hidden = entries.length > 0;
   const locked = !ready && !!vault;
   $("empty").querySelector("p")!.textContent = locked ? "Unlock to see your conversations." : search ? "No matching titles or providers." : "No saved conversations yet.";
@@ -190,7 +219,9 @@ async function refreshTitles(generation: number): Promise<boolean> {
   const current = vault, unlocked = key;
   if (!current || !unlocked || !still(generation)) return false;
   const valid = () => still(generation) && vault === current && key === unlocked;
-  const decrypted = await openTitles(current, unlocked, valid);
+  let decrypted: Map<string, string>;
+  try { decrypted = await openTitles(current, unlocked, valid); }
+  catch (error) { if (!valid()) return false; throw error; }
   if (!valid()) { decrypted.clear(); return false; }
   titles.clear(); titles = decrypted; titleRevision = current.revision;
   return true;
@@ -214,7 +245,7 @@ async function moveView(generation: number): Promise<void> {
   const controller = new AbortController(); activeMove = controller;
   try {
     const token = crypto.randomUUID();
-    const envelope = key && vault ? await sealViewState(key, vault.kdf.salt, token, {
+    const envelope = key && header ? await sealViewState(key, header.kdf.salt, token, {
       pending, title: $<HTMLInputElement>("chat-title").value,
       manualConfirmed: $<HTMLInputElement>("manual-confirm").checked,
       coverage: pendingCoverage, selectedId, search: $<HTMLInputElement>("search").value,
@@ -226,7 +257,14 @@ async function moveView(generation: number): Promise<void> {
 }
 async function restoreView(state: ViewState, generation: number): Promise<void> {
   $<HTMLInputElement>("search").value = state.search;
-  if (state.selectedId) await showRecord(state.selectedId, generation);
+  // Preserve selection/unsaved rename, but not decrypted body contents. The
+  // user opens the transcript from the list in this independently unlocked view.
+  if (state.selectedId && vault?.records.some(record => record.meta.id === state.selectedId)) {
+    selectedId = state.selectedId;
+    $("reader-title").textContent = titles.get(selectedId) ?? "Saved conversation";
+    $("reader-meta").textContent = "Select this conversation in the archive to read its contents.";
+    $("reader").hidden = false;
+  }
   if (!still(generation)) return;
   if (state.renameTitle !== null && selectedId) {
     $<HTMLInputElement>("rename-title").value = state.renameTitle;
@@ -244,24 +282,22 @@ async function run(operation: (generation: number) => Promise<void>): Promise<vo
   busy = true; notice(""); render();
   try { await operation(generation); }
   catch (error) { if (still(generation)) notice(error instanceof Error ? error.message : "Something went wrong. Nothing was saved.", true); }
-  finally { if (still(generation)) { busy = false; render(); } }
+  finally { if (still(generation)) { busy = false; render(); void restoreIncoming(generation); } }
 }
 async function commit(next: Vault, expected: string | null, generation: number): Promise<boolean> {
   if (!still(generation)) return false;
   ownCommit = next.revision;
-  let stored: Vault;
-  try { stored = await rpc<Vault>({ type: "COMMIT_VAULT", vault: next, expectedRevision: expected }); }
-  finally { ownCommit = null; }
-  // An already-dispatched write can finish during locking; never restore a key.
-  const nextVault = validateVault(stored), nextId = await vaultIdentity(nextVault);
-  if (!still(generation)) {
-    if (!key && (vault?.revision ?? null) === expected) { vault = nextVault; vaultId = nextId; render(); }
-    return false;
-  }
-  vault = nextVault; vaultId = nextId;
-  titles.clear(); titleRevision = null;
-  if (vault.version === 2) migrationFailed = false;
-  return true;
+  try {
+    const stored = await rpc<Vault>({ type: "COMMIT_VAULT", vault: next, expectedRevision: expected });
+    const nextVault = validateVault(stored), nextId = await vaultIdentity(nextVault);
+    // An already-dispatched write may finish while locked, but never restores
+    // a key or full archive. Its small header arrives through the worker event.
+    if (!still(generation)) return false;
+    vault = nextVault; header = authHeader(nextVault); headerLoaded = true; vaultId = nextId;
+    titles.clear(); titleRevision = null;
+    if (vault.version === 2) migrationFailed = false;
+    return true;
+  } finally { if (ownCommit === next.revision) ownCommit = null; }
 }
 async function chatRequest<T>(request: "INSPECT_CHAT" | "CAPTURE_CHAT"): Promise<T> {
   const result = await rpc<{ ok: boolean; value: T; error?: string }>({ type: "CHAT_REQUEST", tabId: sourceTab, request });
@@ -282,37 +318,79 @@ async function inspectSource(): Promise<void> {
     $("reconnect").hidden = false;
     $("source-status").textContent = error instanceof Error ? error.message : "Could not connect Hush. Check its site access, then choose Retry connection.";
   }
+  timing("source-ready"); render();
 }
 
-async function finishUnlock(generation: number): Promise<void> {
-  const current = vault, unlocked = key;
-  if (!current || !unlocked || !still(generation)) return;
+async function readHeader(): Promise<AuthHeader | null> {
+  const value = await rpc<unknown>({ type: "READ_AUTH" });
+  return value === null ? null : authHeader(value);
+}
+async function restoreIncoming(generation: number): Promise<void> {
+  if (!key || !header || !incomingView || busy || viewTouched || restoringView || !still(generation)) return;
+  const encrypted = incomingView, unlocked = key;
+  restoringView = true;
   try {
-    if (current.version === 1) notice("Encrypting existing titles. Your saved conversations will be preserved…");
-    const upgraded = await migrateVault(current, unlocked, () => still(generation) && vault === current && key === unlocked);
-    if (!still(generation)) return;
-    if (upgraded.revision !== current.revision && !await commit(upgraded, current.revision, generation)) return;
-    if (!await refreshTitles(generation)) return;
-  } catch (error) {
-    if (still(generation)) {
-      migrationFailed = current.version === 1;
-      lock();
-      notice(current.version === 1
-        ? "Title upgrade could not complete in this view. Reopen Hush to retry, or export an original-format recovery backup; its titles are readable. " + (error instanceof Error ? error.message : "Try unlocking again.")
-        : "Could not decrypt conversation titles. Unlock again or restore a verified backup.", true);
-    }
-    return;
-  }
-  if (incomingView && vault && key) {
-    const encrypted = incomingView;
-    const state = await openViewState(key, vault.kdf.salt, encrypted);
-    if (!still(generation) || incomingView !== encrypted) return;
-    incomingView = null; await restoreView(state, generation);
+    const state = await openViewState(unlocked, header.kdf.salt, encrypted);
+    await archiveReady;
+    if (!still(generation) || key !== unlocked || incomingView !== encrypted || viewTouched || busy) return;
+    incomingView = null;
+    await restoreView(state, generation);
     if (still(generation)) notice("Your unsaved view was restored. Nothing was automatically saved.");
-  } else notice("Vault unlocked for this view. Its session has a fixed expiry.");
+  } catch (error) {
+    if (still(generation)) notice(error instanceof Error ? error.message : "Could not restore this view.", true);
+  } finally { if (still(generation)) restoringView = false; }
+}
+function loadTitles(generation: number): void {
+  const current = vault;
+  void refreshTitles(generation).then(loaded => {
+    if (loaded) {
+      timing("titles-ready"); archiveStatus = "";
+      if (selectedId && titles.has(selectedId)) $("reader-title").textContent = titles.get(selectedId)!;
+      render();
+    }
+  }).catch(() => {
+    if (still(generation) && vault === current) {
+      lock(); notice("Could not decrypt conversation titles. Unlock again or restore a verified backup.", true);
+    }
+  });
+}
+async function finishUnlock(generation: number): Promise<void> {
+  const unlocked = key, expected = header;
+  if (!unlocked || !expected || !still(generation)) return;
+  archiveStatus = "Loading encrypted archive. You can capture a chat now…";
+  // Release authentication before full-vault IPC/validation or title work.
+  archiveReady = new Promise<void>(resolve => setTimeout(resolve, 0)).then(async () => {
+    if (!still(generation) || key !== unlocked) return;
+    timing("archive-load-start");
+    const current = vault ?? validateVault(await rpc<unknown>({ type: "READ_VAULT" }));
+    if (!still(generation) || key !== unlocked) return;
+    if (!sameVaultKey(expected, current)) throw new Error("The vault changed while unlocking. Try again.");
+    vault = current;
+    if (current.version === 1) {
+      const upgraded = await migrateVault(current, unlocked, () => still(generation) && vault === current && key === unlocked,
+        (done, total) => {
+          archiveStatus = `One-time title upgrade: ${done}/${total} conversations verified. Capture is available; saving waits for the upgrade.`;
+          $("archive-status").textContent = archiveStatus; $("archive-status").hidden = false;
+        });
+      if (!still(generation) || !await commit(upgraded, current.revision, generation)) return;
+    }
+    if (!still(generation) || key !== unlocked) return;
+    timing("archive-write-ready");
+    archiveStatus = "Loading encrypted titles…";
+    loadTitles(generation); // revision-fenced, never holds the write gate
+    render();
+  }).catch(error => {
+    if (!still(generation)) return;
+    migrationFailed = vault?.version === 1;
+    lock();
+    notice(migrationFailed
+      ? "Title upgrade could not complete. Reopen Hush to retry, or export an original-format recovery backup; its titles are readable. " + (error instanceof Error ? error.message : "")
+      : error instanceof Error ? error.message : "Could not load the archive.", true);
+  });
+  void restoreIncoming(generation);
 }
 let touchMessage = "";
-const enrolled = () => !!vaultId && enrollment?.vaultId === vaultId;
+const enrolled = () => !!enrollment && (!headerLoaded || (!!vaultId && enrollment.vaultId === vaultId));
 function renderSettings(): void {
   $<HTMLSelectElement>("session-duration").value = String(settings.sessionMinutes);
   const deadline = session.deadline();
@@ -323,7 +401,7 @@ function renderSettings(): void {
   $("touch-toggle").setAttribute("aria-checked", String(enrolled()));
   $("touch-toggle-state").textContent = enrolled() ? "On" : "Off";
   $("touch-setup").hidden = !key || !setupRequested || enrolled();
-  $("touch-unlock").hidden = !vault || !!key || !enrolled();
+  $("touch-unlock").hidden = !!key || !enrolled();
   $("touch-unlock").textContent = "Unlock with Touch ID";
   $("touch-progress").hidden = !activePasskey;
   $("touch-progress-status").textContent = activePasskey ? touchMessage : "";
@@ -355,6 +433,8 @@ $("cancel-touch").addEventListener("click", () => activePasskey?.abort());
 $("touch-setup").addEventListener("submit", event => {
   event.preventDefault(); const passphrase = $<HTMLInputElement>("touch-passphrase").value; $<HTMLFormElement>("touch-setup").reset();
   void run(async generation => {
+    await archiveReady;
+    if (!still(generation)) return;
     if (!key || !vault || !vaultId) throw new Error("Unlock Hush with your passphrase before enabling Touch ID.");
     const current = vault, id = vaultId, previous = enrollment, enrollmentId = crypto.randomUUID();
     const controller = new AbortController(); activePasskey = controller; enrollingId = enrollmentId;
@@ -381,8 +461,8 @@ $("touch-setup").addEventListener("submit", event => {
       if (!valid()) return;
       await unlockWithPasskey(current, wrapped, verification);
       verification.fill(0); verification = undefined;
-      const latest = validateVault(await rpc<unknown>({ type: "READ_VAULT" }));
-      if (JSON.stringify([current.kdf, current.check]) !== JSON.stringify([latest.kdf, latest.check])) throw new Error("The vault changed during setup. Unlock it again before setting up Touch ID.");
+      const latest = await readHeader();
+      if (!sameVaultKey(current, latest)) throw new Error("The vault changed during setup. Unlock it again before setting up Touch ID.");
       if (!valid()) return;
       const stored = await rpc<unknown>({ type: "SET_TOUCH_ID", enrollment: wrapped, expectedEnrollment: previous?.enrollmentId ?? null, vaultId: id, vaultCheck: current.check });
       persisted = true;
@@ -403,23 +483,27 @@ $("touch-setup").addEventListener("submit", event => {
   });
 });
 async function unlockPasskey(generation: number): Promise<void> {
-    if (!vault || !enrollment || !enrolled()) throw new Error("Use your passphrase and configure Touch ID for this vault.");
+    if (!enrollment || !enrolled()) throw new Error("Use your passphrase and configure Touch ID for this vault.");
     const expected = enrollment;
     const controller = new AbortController(); activePasskey = controller;
     touchMessage = "Use Touch ID with this vault's passkey to unlock this view."; renderSettings();
     let secret: Uint8Array | undefined;
     try {
+      timing("credential-request");
       secret = await getPasskeySecret(expected, controller.signal);
       if (!still(generation) || controller.signal.aborted) return;
-      const current = validateVault(await rpc<unknown>({ type: "READ_VAULT" }));
+      timing("credential-returned");
+      const current = await readHeader();
+      if (!current) throw new Error("The vault is no longer available.");
       await refreshPreferences();
       if (!still(generation) || controller.signal.aborted || JSON.stringify(enrollment) !== JSON.stringify(expected)) return;
       const unlocked = await unlockWithPasskey(current, expected, secret);
-      const latest = validateVault(await rpc<unknown>({ type: "READ_VAULT" }));
+      const latest = await readHeader();
       await refreshPreferences();
-      if (JSON.stringify([current.kdf, current.check]) !== JSON.stringify([latest.kdf, latest.check])) throw new Error("The vault changed while unlocking. Try again.");
+      if (!latest || !sameVaultKey(current, latest)) throw new Error("The vault changed while unlocking. Try again.");
       if (!still(generation) || controller.signal.aborted || JSON.stringify(enrollment) !== JSON.stringify(expected)) return;
-      vault = latest; vaultId = expected.vaultId; beginUnlock(unlocked, "touchId"); await finishUnlock(generation);
+      header = latest; headerLoaded = true; vault = null; vaultId = expected.vaultId;
+      beginUnlock(unlocked, "touchId"); await finishUnlock(generation);
       if (still(generation)) touchMessage = "This view was unlocked with its passkey. Its fixed session is independent of other views.";
     } catch (error) {
       if (still(generation) && activePasskey === controller) touchMessage = error instanceof Error ? error.message : "Passkey unlock failed. Use your passphrase.";
@@ -427,7 +511,7 @@ async function unlockPasskey(generation: number): Promise<void> {
     } finally { secret?.fill(0); if (activePasskey === controller) activePasskey = null; }
 }
 function authenticateOpening(): void {
-  openingAuthentication.consider({ ready: initialized, visible: document.visibilityState === "visible", focused: document.hasFocus(), eligible: !!vault && !key && enrolled(), busy });
+  openingAuthentication.consider({ ready: initialized, visible: document.visibilityState === "visible", focused: document.hasFocus(), eligible: !key && enrolled(), busy });
 }
 $("touch-unlock").addEventListener("click", () => {
   openingAuthentication.cancel();
@@ -466,13 +550,14 @@ $("auth-form").addEventListener("submit", event => {
   const confirmation = $<HTMLInputElement>("confirmation").value;
   $<HTMLFormElement>("auth-form").reset();
   void run(async generation => {
-    if (vault) {
-      const current = validateVault(await rpc<unknown>({ type: "READ_VAULT" }));
+    const current = await readHeader();
+    if (!still(generation)) return;
+    if (current) {
       const unlocked = await unlockVault(current, passphrase);
-      const latest = validateVault(await rpc<unknown>({ type: "READ_VAULT" }));
-      if (JSON.stringify([current.kdf, current.check]) !== JSON.stringify([latest.kdf, latest.check])) throw new Error("The vault changed while unlocking. Try again.");
+      const latest = await readHeader();
+      if (!latest || !sameVaultKey(current, latest)) throw new Error("The vault changed while unlocking. Try again.");
       if (!still(generation)) return;
-      vault = latest; vaultId = await vaultIdentity(latest);
+      header = latest; headerLoaded = true; vault = null; vaultId = await vaultIdentity(latest);
       if (!still(generation)) return;
       beginUnlock(unlocked, "passphrase");
     } else {
@@ -486,6 +571,7 @@ $("auth-form").addEventListener("submit", event => {
 });
 $("capture").addEventListener("click", () => void run(async generation => {
   if (!key || sourceTab === null) throw new Error("Unlock the vault and open a supported chat first.");
+  viewTouched = true; incomingView = null;
   cancelSave(); // A failed recapture must never leave an older snapshot savable.
   let snapshot: Snapshot;
   let coverage: "scanned" | "loaded";
@@ -537,13 +623,16 @@ function showSnapshot(snapshot: Snapshot, coverage: "scanned" | "loaded", genera
 $("save-form").addEventListener("submit", event => {
   event.preventDefault();
   void run(async generation => {
+    await archiveReady; // includes one-time v1 upgrade, NOT title loading
+    if (!still(generation)) return;
     if (!key || !vault || !pending) throw new Error("Capture a chat and unlock the vault first.");
     if (pending.mode !== "temporary" && !$<HTMLInputElement>("manual-confirm").checked) throw new Error("Confirm manual saving when temporary mode is not detected.");
     const current = vault;
     const next = await addConversation(current, key, $<HTMLInputElement>("chat-title").value, {
       version: pending.version, sourceUrl: pending.sourceUrl, messages: pending.messages,
     });
-    if (!await commit(next, current.revision, generation) || !await refreshTitles(generation)) return;
+    if (!await commit(next, current.revision, generation)) return;
+    loadTitles(generation);
     cancelSave(); notice("Saved locally · Titles & contents encrypted.");
   });
 });
@@ -571,9 +660,10 @@ $("rename-form").addEventListener("submit", event => {
     const current = vault;
     const id = selectedId;
     const next = await renameConversation(current, key, id, $<HTMLInputElement>("rename-title").value);
-    if (!await commit(next, current.revision, generation) || !await refreshTitles(generation)) return;
+    if (!await commit(next, current.revision, generation)) return;
+    loadTitles(generation);
     // Closing the reader during encryption must not reopen it or restore its title.
-    if (selectedId === id) $("reader-title").textContent = titles.get(id) ?? "";
+    if (selectedId === id) $("reader-title").textContent = $<HTMLInputElement>("rename-title").value.trim();
     cancelRename();
     notice("Transcript renamed. The new title stays searchable.");
   });
@@ -586,7 +676,8 @@ function requestDelete(id: string): void {
     if (!record) return;
     if (!confirm(`Delete “${titles.get(id) ?? "this conversation"}” from this vault?\n\nThis cannot be undone here. Exported backups are not deleted.`)) return;
     const next = { ...current, revision: crypto.randomUUID(), records: current.records.filter(entry => entry.meta.id !== id) };
-    if (!await commit(next, current.revision, generation) || !await refreshTitles(generation)) return;
+    if (!await commit(next, current.revision, generation)) return;
+    loadTitles(generation);
     if (selectedId === id) closeReader();
     notice("Conversation deleted from this vault. Exported backups are unchanged.");
   });
@@ -614,6 +705,8 @@ $("restore-form").addEventListener("submit", event => {
   const confirmed = $<HTMLInputElement>("replace-confirm").checked;
   $<HTMLInputElement>("backup-password").value = "";
   void run(async generation => {
+    await archiveReady;
+    if (!still(generation)) return;
     if (!file || !confirmed) throw new Error("Choose a backup and confirm replacement first.");
     if (file.size > MAX_VAULT_BYTES) throw new Error("This backup exceeds the 128 MiB vault limit.");
     const imported = validateVault(JSON.parse(await file.text()));
@@ -621,7 +714,7 @@ $("restore-form").addEventListener("submit", event => {
     if (!still(generation)) return;
     const upgraded = await migrateVault(imported, importedKey, () => still(generation));
     if (!still(generation)) return;
-    const expected = vault?.revision ?? null;
+    const expected = (await readHeader())?.revision ?? null;
     if (!await commit({ ...upgraded, revision: crypto.randomUUID() }, expected, generation)) return;
     closeReader(); cancelSave(); incomingView = null; beginUnlock(importedKey, "passphrase");
     await finishUnlock(generation);
@@ -652,8 +745,11 @@ for (const type of ["pointerdown", "keydown", "click", "submit"]) document.addEv
 window.addEventListener("focus", () => { checkExpiry(); authenticateOpening(); });
 window.addEventListener("pageshow", () => { checkExpiry(); authenticateOpening(); });
 document.addEventListener("visibilitychange", () => { checkExpiry(); authenticateOpening(); });
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "local") return;
+chrome.runtime.onMessage.addListener((message: unknown, sender) => {
+  if (sender.id !== chrome.runtime.id || sender.tab || sender.url !== chrome.runtime.getURL("background.js")) return;
+  const event = message as { type?: string; changes?: Record<string, chrome.storage.StorageChange> } | null;
+  if (event?.type !== "HUSH_STATE_CHANGED" || !event.changes) return;
+  const changes = event.changes;
   if (changes[SETTINGS_KEY]) {
     try { settings = validateSettings(changes[SETTINGS_KEY].newValue); } catch { settings = { version: 1, sessionMinutes: 5 }; }
   }
@@ -666,22 +762,24 @@ chrome.storage.onChanged.addListener((changes, area) => {
       if (authentication === "touchId") { lock(); notice("Touch ID settings changed. Unlock this view again."); }
     }
   }
-  if (changes.quietVault && vault) {
+  if (changes[AUTH_HEADER_KEY]) {
     try {
-      const next = changes.quietVault.newValue ? validateVault(changes.quietVault.newValue) : null;
-      if (next?.revision !== ownCommit && JSON.stringify([next?.kdf, next?.check]) !== JSON.stringify([vault.kdf, vault.check])) {
-        lock(); vault = next; vaultId = null; touchMessage = ""; migrationFailed = false;
+      // The worker projects storage events so locked views never receive bodies.
+      const value = changes[AUTH_HEADER_KEY]!.newValue;
+      const next = value ? authHeader(value) : null;
+      if (headerLoaded && next?.revision !== ownCommit && !sameVaultKey(next, header)) {
+        lock(); vault = null; vaultId = null; touchMessage = ""; migrationFailed = false;
         notice("The vault was replaced in another view. Unlock it again.");
-        const current = next;
-        if (current) void vaultIdentity(current).then(id => { if (vault === current) { vaultId = id; render(); } });
       }
+      header = next; headerLoaded = true;
+      if (next) void vaultIdentity(next).then(id => { if (header === next) { vaultId = id; render(); } });
+      else { vaultId = null; render(); }
     } catch { lock(); notice("The local vault changed unexpectedly. Reopen Hush; no data was overwritten.", true); }
   }
   renderSettings();
 });
 
-async function initialize(): Promise<void> {
-  render();
+async function initializeSource(): Promise<void> {
   try {
     const explicit = params.get("sourceTab");
     if (explicit && /^\d+$/.test(explicit) && Number.isSafeInteger(Number(explicit))) sourceTab = Number(explicit);
@@ -689,30 +787,40 @@ async function initialize(): Promise<void> {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (tab?.id !== undefined && tab.url && providerForUrl(tab.url)) sourceTab = tab.id;
     }
-    if (sourceTab !== null && params.get("view") !== "full") {
-      void rpc({ type: "VAULT_OPENED", tabId: sourceTab }).catch(() => undefined);
+    if (sourceTab === null) $("source-status").textContent = "Open ChatGPT, Claude or Gemini and use the Hush button to save a chat.";
+    else {
+      if (params.get("view") !== "full") void rpc({ type: "VAULT_OPENED", tabId: sourceTab }).catch(() => undefined);
+      await inspectSource();
     }
-    const stored = await rpc<unknown>({ type: "READ_VAULT" });
-    vault = stored === null ? null : validateVault(stored);
-    vaultId = vault ? await vaultIdentity(vault) : null;
+  } catch { $("source-status").textContent = "Could not inspect this tab. Retry connection."; }
+}
+async function initialize(): Promise<void> {
+  timing("initialize"); render();
+  void initializeSource(); // independent of authentication and archive work
+  const generation = epoch;
+  try {
     try { await refreshPreferences(); }
     catch { settings = { version: 1, sessionMinutes: 5 }; enrollment = null; notice("Settings could not be read. Passphrase unlock is available with a 5-minute session.", true); }
-    if (sourceTab === null) $("source-status").textContent = "Open ChatGPT, Claude or Gemini and use the Hush button to save a chat.";
-    else await inspectSource();
+    if (!still(generation)) return;
+    // Credential metadata suffices to initiate WebAuthn even in an old profile.
+    // Its assertion begins BEFORE the approved one-time header bootstrap.
+    initialized = true; render(); authenticateOpening();
+    const loaded = await readHeader();
+    if (!still(generation)) return;
+    header = loaded; headerLoaded = true;
+    vaultId = loaded ? await vaultIdentity(loaded) : null;
+    if (!still(generation)) return;
+    render();
     const handoff = params.get("handoff");
     if (handoff) {
-      const generation = epoch;
-      try {
-        const hasState = await receiveViewState(handoff, vault?.kdf.salt ?? null,
-          value => { incomingView = value; },
-          () => { lock(); notice("View change cancelled. No preview was saved."); }, () => still(generation));
-        if (hasState) notice("Unlock to restore your unsaved preview and title. Nothing has been saved to the vault.");
-      } catch (error) { openingAuthentication.cancel(); incomingView = null; notice(error instanceof Error ? error.message : "Could not receive the unsaved view.", true); }
+      void receiveViewState(handoff, loaded?.kdf.salt ?? null,
+        value => { if (!viewTouched && still(generation)) incomingView = value; },
+        () => { if (still(generation)) { lock(); notice("View change cancelled. No preview was saved."); } }, () => still(generation))
+        .then(() => { if (still(generation)) void restoreIncoming(generation); })
+        .catch(error => { if (still(generation)) { incomingView = null; notice(error instanceof Error ? error.message : "Could not receive the unsaved view.", true); } });
     }
-    initialized = true; render(); authenticateOpening();
   } catch (error) {
-    notice(error instanceof Error ? error.message : "Could not load the local vault.", true);
-    $("source-status").textContent = "Local storage could not be read. No data has been overwritten.";
+    notice(error instanceof Error ? error.message : "Could not load authentication metadata.", true);
   }
 }
 void initialize();

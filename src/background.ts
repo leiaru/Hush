@@ -1,4 +1,5 @@
-import { STORAGE_KEY } from "./schema";
+import { createAuthStorage } from "./auth-storage";
+import { AUTH_HEADER_KEY, authHeader } from "./schema";
 import { createVaultStore } from "./store";
 import { installVaultTransfer } from "./vault-transfer";
 import { providerForUrl } from "./sites";
@@ -17,14 +18,33 @@ const connection = createChatConnection({
 });
 
 const ready = chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
-const store = createVaultStore({
-  async read() { await ready; return (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY] ?? null; },
-  async write(vault) { await ready; await chrome.storage.local.set({ [STORAGE_KEY]: vault }); },
+const storage = createAuthStorage({
+  async get(keys) { await ready; return chrome.storage.local.get(keys); },
+  async set(value) { await ready; await chrome.storage.local.set(value); },
+});
+const store = createVaultStore(storage);
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  const projected: Record<string, { newValue?: unknown }> = {};
+  for (const name of [SETTINGS_KEY, PASSKEY_KEY]) if (changes[name]) projected[name] = changes[name]!;
+  try {
+    if (storage.changed(changes)) void store.header().catch(() => undefined);
+    if (changes[AUTH_HEADER_KEY] || changes.quietVault) {
+      const value = (changes[AUTH_HEADER_KEY] ?? changes.quietVault)!.newValue;
+      projected[AUTH_HEADER_KEY] = { newValue: value == null ? null : authHeader(value) };
+    }
+  } catch {
+    // Fail closed in views without shipping malformed or oversized input.
+    projected[AUTH_HEADER_KEY] = { newValue: { invalid: true } };
+  }
+  // Only the worker subscribes to full storage events. Locked views must not
+  // receive old/new image-heavy vault objects whenever another view saves.
+  if (Object.keys(projected).length) void chrome.runtime.sendMessage({ type: "HUSH_STATE_CHANGED", changes: projected }).catch(() => undefined);
 });
 const preferences = createPreferenceStore({
   async read() { await ready; return chrome.storage.local.get([SETTINGS_KEY, PASSKEY_KEY]); },
   async write(value) { await ready; await chrome.storage.local.set(value); },
-  vault: () => store.read(),
+  vault: () => store.header(),
 });
 function trustedPage(sender: chrome.runtime.MessageSender): boolean {
   if (sender.id !== chrome.runtime.id || !sender.url || (sender.frameId !== undefined && sender.frameId !== 0)) return false;
@@ -126,6 +146,7 @@ chrome.runtime.onMessage.addListener((input: unknown, sender, respond) => {
       if (typeof message.tabId !== "number" || (message.request !== "INSPECT_CHAT" && message.request !== "CAPTURE_CHAT")) throw new Error("Invalid chat request.");
       return await connection.request(message.tabId, message.request);
     }
+    if (message.type === "READ_AUTH") return await store.header();
     if (message.type === "READ_SETTINGS") return await preferences.read();
     if (message.type === "SET_DURATION") return await preferences.duration(message.minutes);
     if (message.type === "SET_TOUCH_ID") return await preferences.enrollment(message.enrollment, message.expectedEnrollment, message.vaultId, message.vaultCheck);

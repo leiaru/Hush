@@ -1,13 +1,24 @@
-import { validateVault } from "./schema";
-import type { Vault } from "./schema";
+import { validateVault, authHeader } from "./schema";
+import type { Vault, AuthHeader } from "./schema";
 
-export interface VaultStorage { read(): Promise<unknown | null>; write(vault: Vault): Promise<void> }
+export interface VaultStorage { read(): Promise<unknown | null>; write(vault: Vault): Promise<void>; header?(): Promise<AuthHeader | null> }
 
 // Serialize across all popups/tabs in the service worker. Compare revisions to
 // reject stale writes instead of silently losing another window's saved chat.
 export function createVaultStore(storage: VaultStorage) {
   let queue: Promise<unknown> = Promise.resolve();
   return {
+    header(): Promise<AuthHeader | null> {
+      // Bootstrap and commits use the SAME queue, so a late bootstrap cannot
+      // overwrite the header of a newly committed/replaced vault.
+      const operation = queue.then(async () => {
+        if (storage.header) return storage.header();
+        const value = await storage.read();
+        return value == null ? null : authHeader(value);
+      });
+      queue = operation.catch(() => undefined);
+      return operation;
+    },
     async read(): Promise<Vault | null> {
       const value = await storage.read();
       return value == null ? null : validateVault(value);

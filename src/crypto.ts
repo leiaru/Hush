@@ -1,5 +1,5 @@
-import { FORMAT, ITERATIONS, base64ToBytes, bytesToBase64, cleanTitle, requireValue, validateConversation, validateRecord, validateVault } from "./schema";
-import type { Conversation, Kdf, Metadata, RecordEntry, Sealed, Vault } from "./schema";
+import { FORMAT, ITERATIONS, base64ToBytes, bytesToBase64, cleanTitle, requireValue, validateConversation, validateRecord, validateVault, authHeader } from "./schema";
+import type { Conversation, Kdf, Metadata, RecordEntry, Sealed, Vault, AuthHeader } from "./schema";
 import { providerForUrl } from "./sites";
 import { verifyImages } from "./image";
 import { validateEnrollment, validatePasskeyBinding, validatePasskeyEnrollment, uuid } from "./settings";
@@ -56,8 +56,8 @@ export async function createVault(passphrase: string): Promise<{ vault: Vault; k
   const check = await encrypt(key, CHECK, checkAad(kdf));
   return { key, vault: validateVault({ format: FORMAT, version: 2, revision: crypto.randomUUID(), kdf, check, records: [] }) };
 }
-export async function unlockVault(input: Vault, passphrase: string): Promise<CryptoKey> {
-  const vault = validateVault(input);
+export async function unlockVault(input: AuthHeader, passphrase: string): Promise<CryptoKey> {
+  const vault = authHeader(input);
   const key = await deriveKey(passphrase, vault.kdf);
   requireValue(await decrypt(key, vault.check, checkAad(vault.kdf)) === CHECK, AUTH_ERROR);
   return key;
@@ -83,23 +83,25 @@ export async function openTitles(input: Vault, key: CryptoKey, valid: () => bool
   requireValue(vault.version === 2, "Unlock and upgrade this vault before browsing titles.");
   const titles = new Map<string, string>();
   try {
-    for (const record of vault.records) {
+    for (let offset = 0; offset < vault.records.length; offset += 8) {
       requireCurrent(valid);
-      const title = await readTitle(vault, key, record);
+      const batch = vault.records.slice(offset, offset + 8);
+      const decrypted = await Promise.all(batch.map(record => readTitle(vault, key, record)));
       requireCurrent(valid);
-      titles.set(record.meta.id, title);
+      batch.forEach((record, index) => titles.set(record.meta.id, decrypted[index]!));
     }
     requireCurrent(valid);
     return titles;
   } catch (error) { titles.clear(); throw error; }
 }
-export async function migrateVault(input: Vault, key: CryptoKey, valid: () => boolean = () => true): Promise<Vault> {
+export async function migrateVault(input: Vault, key: CryptoKey, valid: () => boolean = () => true, progress: (done: number, total: number) => void = () => {}): Promise<Vault> {
   requireCurrent(valid);
   const vault = validateVault(input);
   if (vault.version === 2) return vault;
   requireValue(await decrypt(key, vault.check, checkAad(vault.kdf)) === CHECK, AUTH_ERROR);
   requireCurrent(valid);
   const records: RecordEntry[] = [];
+  progress(0, vault.records.length);
   for (const record of vault.records) {
     requireCurrent(valid);
     // Authenticate every old record before an atomic replacement can be committed.
@@ -108,6 +110,7 @@ export async function migrateVault(input: Vault, key: CryptoKey, valid: () => bo
     const title = await encrypt(key, JSON.stringify(record.meta.title), titleAad(record, vault.kdf));
     requireCurrent(valid);
     records.push({ meta: { ...record.meta, title }, sealed: record.sealed });
+    progress(records.length, vault.records.length);
   }
   const migrated = validateVault({ ...vault, version: 2, revision: crypto.randomUUID(), records });
   requireCurrent(valid);
@@ -159,8 +162,8 @@ export async function verifyBackup(vault: Vault, passphrase: string): Promise<Cr
 }
 
 /** Stable across record changes, but not another vault/KDF. Never a secret. */
-export async function vaultIdentity(input: Vault): Promise<string> {
-  const vault = validateVault(input);
+export async function vaultIdentity(input: AuthHeader): Promise<string> {
+  const vault = authHeader(input);
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(checkAad(vault.kdf))));
   return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 }
@@ -224,8 +227,8 @@ export async function sealPasskeyEnrollment(input: Vault, key: CryptoKey, secret
     return validatePasskeyEnrollment({ ...binding, iv: bytesToBase64(iv), ciphertext: bytesToBase64(new Uint8Array(ciphertext)) })!;
   } finally { raw.fill(0); }
 }
-export async function unlockWithPasskey(input: Vault, value: PasskeyEnrollment, secret: Uint8Array): Promise<CryptoKey> {
-  const vault = validateVault(input), item = validatePasskeyEnrollment(value)!;
+export async function unlockWithPasskey(input: AuthHeader, value: PasskeyEnrollment, secret: Uint8Array): Promise<CryptoKey> {
+  const vault = authHeader(input), item = validatePasskeyEnrollment(value)!;
   requireValue(secret.length === 32 && item.vaultId === await vaultIdentity(vault), "This passkey is not configured for this vault. Use your passphrase.");
   try {
     const wrapping = await importWrapping(secret, "decrypt");
