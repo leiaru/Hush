@@ -4,6 +4,9 @@ Save temporary chats from ChatGPT, Claude and Gemini to a local encrypted vault.
 
 [MIT licensed](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
+<img width="946" height="630" alt="image" src="https://github.com/user-attachments/assets/73a75647-62e3-489d-b465-1777d2407773" />
+
+
 ## What it supports
 
 - **Providers:** ChatGPT, Claude and Gemini.
