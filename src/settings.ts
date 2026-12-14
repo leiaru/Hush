@@ -3,11 +3,10 @@ import type { SessionMinutes } from "./session";
 import { base64ToBytes, requireValue } from "./schema";
 
 export const SETTINGS_KEY = "hushSettings";
-// Legacy native enrollment is left untouched; browser credentials use a separate key.
+// Legacy native enrollment key is left untouched; browser credentials use a separate key.
 export const TOUCH_ID_KEY = "hushTouchId";
 export const PASSKEY_KEY = "hushPasskey";
 export interface Settings { version: 1; sessionMinutes: SessionMinutes }
-export interface TouchIdEnrollment { version: 1; vaultId: string; enrollmentId: string; iv: string; ciphertext: string }
 export interface PasskeyBinding {
   version: 1; method: "webauthn-prf"; vaultId: string; enrollmentId: string;
   origin: string; credentialId: string; publicKey: string; salt: string; userId: string;
@@ -20,15 +19,6 @@ export function validateSettings(value: unknown): Settings {
   const settings = value as Settings;
   requireValue(!!settings && typeof settings === "object" && Object.keys(settings).sort().join() === "sessionMinutes,version" && settings.version === 1, "Hush settings could not be read. No vault data was changed.");
   return { version: 1, sessionMinutes: sessionMinutes(settings.sessionMinutes) };
-}
-export function validateEnrollment(value: unknown): TouchIdEnrollment | null {
-  if (value === undefined || value === null) return null;
-  const item = value as TouchIdEnrollment;
-  requireValue(!!item && typeof item === "object" && Object.keys(item).sort().join() === "ciphertext,enrollmentId,iv,vaultId,version" && item.version === 1, "Touch ID setup is invalid. Use your passphrase.");
-  requireValue(typeof item.vaultId === "string" && /^[0-9a-f]{64}$/.test(item.vaultId) && uuid(item.enrollmentId), "Touch ID setup is invalid. Use your passphrase.");
-  requireValue(typeof item.iv === "string" && item.iv.length === 16 && base64ToBytes(item.iv).length === 12);
-  requireValue(typeof item.ciphertext === "string" && item.ciphertext.length === 64 && base64ToBytes(item.ciphertext).length === 48);
-  return { version: 1, vaultId: item.vaultId, enrollmentId: item.enrollmentId, iv: item.iv, ciphertext: item.ciphertext };
 }
 export function validatePasskeyBinding(value: unknown): PasskeyBinding {
   const item = value as PasskeyBinding;
@@ -48,6 +38,7 @@ export function validatePasskeyEnrollment(value: unknown): PasskeyEnrollment | n
   requireValue(typeof value === "object" && Object.keys(value).sort().join() === "ciphertext,credentialId,enrollmentId,iv,method,origin,publicKey,salt,userId,vaultId,version", "Passkey setup is invalid. Use your passphrase.");
   const { iv, ciphertext, ...binding } = value as PasskeyEnrollment;
   const checked = validatePasskeyBinding(binding);
-  validateEnrollment({ version: 1, vaultId: checked.vaultId, enrollmentId: checked.enrollmentId, iv, ciphertext });
+  requireValue(typeof iv === "string" && iv.length === 16 && base64ToBytes(iv).length === 12);
+  requireValue(typeof ciphertext === "string" && ciphertext.length === 64 && base64ToBytes(ciphertext).length === 48);
   return { ...checked, iv, ciphertext };
 }

@@ -2,7 +2,7 @@
 
 Save temporary chats from ChatGPT, Claude and Gemini to a local encrypted vault. No account, backend, analytics or automatic recording—you choose what to keep.
 
-[MIT licensed](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+[MIT licensed](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [How I built it](https://leiaruseva.com/builds/hush/)
 
 <img width="946" height="630" alt="image" src="https://github.com/user-attachments/assets/73a75647-62e3-489d-b465-1777d2407773" />
 

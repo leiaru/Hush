@@ -2,8 +2,8 @@ import { FORMAT, ITERATIONS, base64ToBytes, bytesToBase64, cleanTitle, requireVa
 import type { Conversation, Kdf, Metadata, RecordEntry, Sealed, Vault, AuthHeader } from "./schema";
 import { providerForUrl } from "./sites";
 import { verifyImages } from "./image";
-import { validateEnrollment, validatePasskeyBinding, validatePasskeyEnrollment, uuid } from "./settings";
-import type { TouchIdEnrollment, PasskeyBinding, PasskeyEnrollment } from "./settings";
+import { validatePasskeyBinding, validatePasskeyEnrollment } from "./settings";
+import type { PasskeyBinding, PasskeyEnrollment } from "./settings";
 
 const encoder = new TextEncoder();
 // Fixed encrypted v1 marker, not display text. Renaming it would break existing vaults.
@@ -176,38 +176,10 @@ export async function prepareTouchIdKey(input: Vault, passphrase: string): Promi
   requireValue(await decrypt(key, vault.check, checkAad(vault.kdf)) === CHECK, AUTH_ERROR);
   return key;
 }
-const touchAad = (vaultId: string, enrollmentId: string) => encoder.encode(JSON.stringify(["Hush: Touch ID wrapping v1", vaultId, enrollmentId]));
 async function importWrapping(secret: Uint8Array, usage: "encrypt" | "decrypt"): Promise<CryptoKey> {
   const bytes = new Uint8Array(secret);
   try { return await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, [usage]); }
   finally { bytes.fill(0); }
-}
-export async function sealTouchIdEnrollment(input: Vault, key: CryptoKey, secret: Uint8Array, enrollmentId: string): Promise<TouchIdEnrollment> {
-  requireValue(secret.length === 32 && uuid(enrollmentId));
-  const vault = validateVault(input);
-  requireValue(await decrypt(key, vault.check, checkAad(vault.kdf)) === CHECK, AUTH_ERROR);
-  const vaultId = await vaultIdentity(vault);
-  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", key));
-  try {
-    const wrapping = await importWrapping(secret, "encrypt");
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: touchAad(vaultId, enrollmentId), tagLength: 128 }, wrapping, raw);
-    return validateEnrollment({ version: 1, vaultId, enrollmentId, iv: bytesToBase64(iv), ciphertext: bytesToBase64(new Uint8Array(ciphertext)) })!;
-  } finally { raw.fill(0); }
-}
-export async function unlockWithTouchId(input: Vault, value: TouchIdEnrollment, secret: Uint8Array): Promise<CryptoKey> {
-  const vault = validateVault(input), item = validateEnrollment(value)!;
-  requireValue(secret.length === 32 && item.vaultId === await vaultIdentity(vault), "Touch ID is not configured for this vault. Use your passphrase.");
-  try {
-    const wrapping = await importWrapping(secret, "decrypt");
-    const raw = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: base64ToBytes(item.iv), additionalData: touchAad(item.vaultId, item.enrollmentId), tagLength: 128 }, wrapping, base64ToBytes(item.ciphertext)));
-    try {
-      requireValue(raw.length === 32);
-      const key = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
-      requireValue(await decrypt(key, vault.check, checkAad(vault.kdf)) === CHECK, AUTH_ERROR);
-      return key;
-    } finally { raw.fill(0); }
-  } catch { throw new Error("Touch ID could not unlock this vault. Use your passphrase, then set up Touch ID again."); }
 }
 
 // This is a new, extension-local wrapping envelope, NOT a vault/backup migration.

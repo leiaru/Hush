@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 
 const generatedRoots = new Set([
   ".git", "node_modules", "dist", "test-results", "playwright-report", "coverage",
-  "native/.build", "native/build",
 ]);
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const markers = [
